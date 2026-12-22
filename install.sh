@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # penumbra installer: dependencies, scenefx, compositor, helper scripts.
+# EXPERIMENTAL and optional: the README explains how to build by hand instead.
 #   ./install.sh            asks what you want
 #   ./install.sh --full -y  everything, no questions
 #   ./install.sh --help
@@ -24,7 +25,7 @@ die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 run()  { if [ "$DRY" = 1 ]; then printf '   would run: %s\n' "$*"; else "$@"; fi; }
 
 usage() { cat <<'USAGE'
-penumbra installer
+penumbra installer (experimental, optional: see "by hand" in the README)
 
 usage: ./install.sh [options]      (no options: asks what you want)
 
@@ -152,6 +153,9 @@ export PKG_CONFIG_PATH="$LOCAL/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH
 pc() { pkg-config --exists "$1" 2>/dev/null; }
 yn() { [ "$1" = 1 ] && echo yes || echo no; }
 
+warn "EXPERIMENTAL: this script is new and not tested on every distro. It installs"
+warn "packages with sudo and builds into ~/.local. Use it at your own risk; --dry-run"
+warn "only shows the steps, and the README explains how to build by hand instead."
 say "plan"
 cat <<PLAN
    distro packages    $([ "$DEPS" = 1 ] && echo "${family:-not supported, install them yourself}" || echo skipped)
@@ -165,7 +169,7 @@ cat <<PLAN
 PLAN
 if [ "$YES" = 0 ] && [ "$DRY" = 0 ]; then
 	have_tty || die "no terminal to confirm on; add -y"
-	ask "go ahead?" y || exit 0
+	ask "this is experimental, go ahead?" n || exit 0
 fi
 
 if [ "$DEPS" = 1 ] && [ -n "$PM" ]; then

@@ -77,6 +77,17 @@ and contributes fixes back here.
 
 ## install
 
+you can build it [by hand](#by-hand) or use the optional install script.
+
+### install script (optional, experimental)
+
+> [!WARNING]
+> **the install script is experimental.** it installs packages with sudo, builds
+> libraries into `~/.local` and can add a login entry. the package step has not
+> been tested on real debian, fedora or fresh arch systems yet. look at
+> `./install.sh --dry-run` first, keep another desktop or a tty to fall back on,
+> and use it at your own risk. if it breaks, please open an issue.
+
 ```
 git clone https://github.com/PKpro4/penumbra ~/penumbra
 cd ~/penumbra
@@ -109,7 +120,7 @@ and rebuilds itself when your wallpaper colors change.
 
 ### by hand
 
-with wlroots 0.19, scenefx 0.4, libinput, libxkbcommon, libdrm, fcft, pixman,
+no script needed. with wlroots 0.19, scenefx 0.4, libinput, libxkbcommon, libdrm, fcft, pixman,
 xcb-util-wm and xwayland installed:
 
 ```
