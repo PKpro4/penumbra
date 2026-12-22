@@ -27,6 +27,10 @@ penumbra.o: penumbra.c client.h blur.h wallpaper.h bar.h tabletmode.h touch.h pe
 	tablet-v2-protocol.h
 util.o: util.c util.h
 
+# fresh clone: start with the default palette (wal-penumbra replaces it)
+wal_colors.h:
+	cp config/wal_colors.default.h $@
+
 WAYLAND_SCANNER   = `$(PKG_CONFIG) --variable=wayland_scanner wayland-scanner`
 WAYLAND_PROTOCOLS = `$(PKG_CONFIG) --variable=pkgdatadir wayland-protocols`
 

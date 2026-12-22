@@ -75,33 +75,47 @@ and contributes fixes back here.
 ![eclipse orrery](docs/eclipse-orrery.png)
 ![eclipse eye](docs/eclipse-eye.png)
 
-## building
-
-arch/artix package names, adjust for your distro (scenefx 0.4 is not packaged
-everywhere — build it from the scenefx repo into `~/.local`, `config.mk` looks
-there):
+## install
 
 ```
-base-devel wlroots0.19 libinput libxkbcommon libdrm fcft pixman
-xorg-server-xwayland xcb-util-wm
+git clone https://github.com/PKpro4/penumbra ~/penumbra
+cd ~/penumbra
+./install.sh
 ```
 
-the helper scripts in `bin/` (session launcher, settings app, pywal glue,
-lock screen, `eclipse`) want python with GTK4/libadwaita and numpy, plus
-`pywal16`, `grim`, `wtype` and `foot`:
+or in one line:
 
 ```
-install -m755 bin/* ~/.local/bin/
+curl -fsSL https://raw.githubusercontent.com/PKpro4/penumbra/main/install.sh | bash
 ```
 
-then:
+it asks what you want (full, minimal or pick each part), shows the plan, and
+then installs the packages, builds wlroots 0.19 and scenefx 0.4 into `~/.local`
+if you don't have them, and builds penumbra. run it as your normal user, it
+calls sudo when it needs it.
 
 ```
-git clone https://github.com/PKpro4/penumbra
-cd penumbra
+./install.sh --full -y                 # everything, no questions
+./install.sh --minimal                 # only the compositor
+./install.sh --full --no-eclipse       # leave parts out
+./install.sh --dry-run                 # only show what it would do
+./install.sh --uninstall
+```
+
+packages are handled on arch, debian 13+ and fedora (and distros based on
+them). anywhere else install the dependencies yourself; the script tells you
+what is missing and does the rest. keep the source folder: penumbra runs from it
+and rebuilds itself when your wallpaper colors change.
+
+### by hand
+
+with wlroots 0.19, scenefx 0.4, libinput, libxkbcommon, libdrm, fcft, pixman,
+xcb-util-wm and xwayland installed:
+
+```
 make
 sudo make install    # binary ends up in /usr/local/bin
-penumbra               # from a tty, not from inside another compositor
+penumbra             # from a tty, not from inside another compositor
 ```
 
 works from a tty; if you use a display manager that reads wayland-sessions it
@@ -128,8 +142,8 @@ have an image that follows the canvas zoom.
 ### pywal16 palette
 
 The colors in `config_appearance.h` and `config_bar.h` come from a pywal16
-palette. `wal_colors.h` is generated into the source tree and is gitignored, so
-generate it before the first build:
+palette. a fresh clone starts with a default one; to make your own (the
+installer puts the needed pywal template from `templates/` in place):
 
 ```
 wal -i ~/Downloads/wey.jpg -n      # dark palette -> ~/.cache/wal/penumbra-colors.h
