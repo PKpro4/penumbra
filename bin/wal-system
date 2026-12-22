@@ -1,0 +1,59 @@
+#!/bin/sh
+# wal-system — apply the current pywal16 palette to the desktop.
+#
+# Called after `wal -i <image>` (wal-penumbra does this automatically). It
+# refreshes the parts of the system that do not read ~/.cache/wal directly:
+# GTK3/4, the portal colour scheme, btop, X resources (st, xterm, …), dunst
+# and the X11 wallpaper.
+set -eu
+
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wal"
+selfdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# GTK3/GTK4
+[ -x "$selfdir/wal-gtk" ] && "$selfdir/wal-gtk" || true
+
+# portal: dark/light preference + GNOME accent
+[ -x "$selfdir/wal-portal" ] && "$selfdir/wal-portal" || true
+
+# btop
+[ -x "$selfdir/wal-btop" ] && "$selfdir/wal-btop" || true
+
+# cava: rewrite its [color] section from the palette
+[ -x "$selfdir/wal-cava" ] && "$selfdir/wal-cava" || true
+
+# X resources: st and other X11 apps read these (pywal merges them too, but do
+# it explicitly so `wal-system` works even after `wal -n`/`wal -R`).
+if command -v xrdb >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+	xrdb -merge -quiet "$CACHE/colors.Xresources" 2>/dev/null || true
+	# vxwm/dwm border colors (vxwm reads dwm.color0/dwm.color6)
+	[ -f "$CACHE/dwm.Xresources" ] && \
+		xrdb -merge -quiet "$CACHE/dwm.Xresources" 2>/dev/null || true
+fi
+
+# dunst notifications
+if command -v dunstctl >/dev/null 2>&1; then
+	mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/dunst"
+	if [ ! -L "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc" ]; then
+		[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc" ] && \
+			mv "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc" \
+			   "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc.bak" 2>/dev/null || true
+		ln -sf "$CACHE/dunstrc" "${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc"
+	fi
+	dunstctl reload 2>/dev/null || true
+fi
+
+# Firefox via the pywalfox extension (if the native host is installed)
+if command -v pywalfox >/dev/null 2>&1; then
+	pywalfox update >/dev/null 2>&1 || true
+fi
+
+# X11 wallpaper (penumbra draws its own wallpaper on Wayland)
+if [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && command -v feh >/dev/null 2>&1; then
+	wp=$(sed -n 's/^wallpaper="\(.*\)"/\1/p' "$CACHE/colors.sh" 2>/dev/null | head -n1)
+	if [ -n "$wp" ] && [ -f "$wp" ]; then
+		feh --no-fehbg --bg-fill "$wp" 2>/dev/null || true
+	fi
+fi
+
+echo "wal-system: applied pywal16 palette"

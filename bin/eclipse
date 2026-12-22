@@ -1,0 +1,1619 @@
+#!/usr/bin/env python3
+"""eclipse - a pocket universe for your terminal, drawn in braille, coloured live by pywal.
+
+usage:
+  eclipse [SCENE]                 auto-cycle all scenes (or show just SCENE)
+  eclipse --scene orrery|eye|globe|tunnel
+  eclipse --list | --version
+  eclipse --fps 24 --speed 1.0 --no-cycle --mono --seconds N
+  eclipse --snapshot out.ans --scene S --time T|eclipse[+-s] --size 120x36 [--gaze X,Y[,BLINK]]
+
+keys:  <-/-> or p/n scene   space pause   +/- speed   c auto-cycle   f fps
+       h help   q/Esc quit   mouse: move (eye follows), click (per-scene ripple)
+
+Scenes: orrery (solar system with a recurring penumbral eclipse), eye, globe, tunnel.
+Colours are read from ~/.cache/wal/colors.json and crossfade when it changes.
+Rendering: float RGB canvas at 2x4 sub-pixels per cell -> blue-noise dithered braille,
+diffed against the previous frame and written once per frame.
+"""
+import argparse, atexit, json, math, os, re, select, signal, sys, time
+import numpy as np
+
+VERSION = "1.0"
+F32 = np.float32
+WAL = os.path.expanduser("~/.cache/wal/colors.json")
+SCENES = ("orrery", "eye", "globe", "tunnel")
+
+
+def sstep(a, b, x):
+    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def mix(a, b, t):
+    return a + (b - a) * t
+
+
+# ───────────────────────────── palette ─────────────────────────────
+FALLBACK = dict(bg="#14101e", fg="#d9d4ee", c=[
+    "#14101e", "#e0788c", "#e8a87c", "#e6d28a", "#7fc8a9", "#7aa8e8", "#b08ae0", "#d9d4ee",
+    "#4a4466", "#e0788c", "#e8a87c", "#e6d28a", "#7fc8a9", "#7aa8e8", "#b08ae0", "#ffffff"])
+
+
+def _hex(s):
+    s = s.lstrip("#")
+    return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], F32) / 255.0
+
+
+def load_wal():
+    try:
+        with open(WAL) as f:
+            j = json.load(f)
+        return dict(bg=j["special"]["background"], fg=j["special"]["foreground"],
+                    c=[j["colors"]["color%d" % i] for i in range(16)])
+    except Exception:
+        return FALLBACK
+
+
+def derive(raw, mono, k=1.0):
+    """-> (10,3): bg, fg, six accents (bright->mid), sun, hot. A 'display palette': hues come from
+    wal but lightness/saturation are lifted so the brightest things approach white (k = --contrast)."""
+    white = np.ones(3, F32)
+    bg = _hex(raw["bg"])
+    fg = mix(_hex(raw["fg"]), white, min(0.5, 0.3 * k))
+    cand = []
+    for i in (4, 5, 6, 7, 12, 13, 14, 15, 1, 2, 3, 9, 10, 11):
+        c = _hex(raw["c"][i])
+        l = c.mean()
+        c = np.clip(l + (c - l) * (1 + 0.4 * k), 0, 1)
+        cand.append(c / max(c.max(), 1e-3))              # hue only, brightness assigned below
+    chosen = [cand[int(np.argmax([c.max() - c.min() for c in cand]))]]
+    while len(chosen) < 6:
+        d = [min(np.abs(c - s).sum() for s in chosen) for c in cand]
+        j = int(np.argmax(d))
+        if d[j] < 0.1:
+            break
+        chosen.append(cand[j])
+    while len(chosen) < 6:
+        chosen.append(chosen[len(chosen) % max(1, len(chosen))])
+    level = np.array([1.0, 0.92, 0.84, 0.76, 0.68, 0.6], F32)
+    acc = np.array([c * min(1.0, lv * (0.8 + 0.2 * k)) for c, lv in zip(chosen, level)], F32)
+    if mono:
+        acc = np.array([chosen[0] * lv for lv in level], F32)
+    hot = mix(acc[0], white, min(0.85, 0.6 * k))
+    sun = mix(hot, acc[1], 0.2)
+    return np.vstack([bg, fg, acc, sun, hot]).astype(F32)
+
+
+class Palette:
+    """Live wal colours with a 0.8 s crossfade whenever colors.json changes."""
+    FADE = 0.8
+
+    def __init__(self, mono=False, live=True, contrast=1.0):
+        self.mono, self.live, self.contrast = mono, live, contrast
+        self.tgt = self.cur = self.src = derive(load_wal(), mono, contrast)
+        self.k = 1.0
+        self.mt = self._mtime()
+        self.poll_at = 0.0
+
+    def _mtime(self):
+        try:
+            return os.stat(WAL).st_mtime
+        except OSError:
+            return None
+
+    def step(self, dt, now):
+        if self.live and now >= self.poll_at:
+            self.poll_at = now + 1.0
+            m = self._mtime()
+            if m != self.mt:
+                self.mt = m
+                self.src, self.tgt, self.k = self.cur, derive(load_wal(), self.mono, self.contrast), 0.0
+        if self.k < 1.0:
+            self.k = min(1.0, self.k + dt / self.FADE)
+            self.cur = mix(self.src, self.tgt, float(sstep(0, 1, self.k)))
+
+    bg = property(lambda s: s.cur[0])
+    fg = property(lambda s: s.cur[1])
+    sun = property(lambda s: s.cur[8])
+    hot = property(lambda s: s.cur[9])
+
+    def acc(self, i):
+        return self.cur[2 + i % 6]
+
+
+# ───────────────────────────── canvas ─────────────────────────────
+def blue_noise(n=32, sigma=1.5):
+    """Void-filling rank matrix: cheap blue-noise-ish threshold tile for dithering."""
+    yy, xx = np.mgrid[:n, :n]
+    dx, dy = np.minimum(xx, n - xx), np.minimum(yy, n - yy)
+    K = np.exp(-(dx * dx + dy * dy) / (2 * sigma * sigma))
+    energy = np.zeros((n, n))
+    rank = np.zeros((n, n))
+    placed = np.zeros((n, n), bool)
+    for i in range(n * n):
+        e = np.where(placed, 1e9, energy)
+        y, x = divmod(int(np.argmin(e)), n)
+        rank[y, x] = i
+        placed[y, x] = True
+        energy += np.roll(K, (y, x), (0, 1))
+    return ((rank + 0.5) / (n * n)).astype(F32)
+
+
+BN = blue_noise()
+BRAILLE_W = np.array([[1, 8], [2, 16], [4, 32], [64, 128]], np.uint16)
+ROWLUT = [np.array([0, w[0], w[1], w[0] | w[1]], np.uint16) for w in BRAILLE_W]
+POP = np.array([bin(i).count("1") for i in range(256)], np.float32)
+GAMMA85 = ((np.arange(256) / 255.0) ** 0.85 * 255 + 0.5).astype(np.uint8)
+LUMW = np.array([0.42, 0.48, 0.3], F32)
+
+
+class Canvas:
+    def __init__(self, cols, rows, pal, res=1):
+        """res=2 renders scenes at half resolution (adaptive fallback); quantise() upsamples."""
+        self.cols, self.rows, self.pal, self.res = cols, rows, pal, res
+        self.W, self.H = cols * 2 // res, rows * 4 // res
+        self.buf = np.zeros((self.H, self.W, 3), F32)
+        self.crisp = np.zeros((self.H, self.W), bool)    # points/lines: pixel stays lit whatever its intensity (intensity -> colour)
+        # gamma 0.8 folded into the dither threshold: lum**0.8 > t  <=>  lum > t**1.25
+        self.thr = np.tile(BN ** 1.25, (rows * 4 // 32 + 1, cols * 2 // 32 + 1))[:rows * 4, :cols * 2]
+
+    def clear(self):
+        self.buf.fill(0)
+        self.crisp.fill(False)
+
+    def region(self, cx, cy, r):
+        x0, x1 = max(0, int(cx - r)), min(self.W, int(cx + r) + 2)
+        y0, y1 = max(0, int(cy - r)), min(self.H, int(cy + r) + 2)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        X = (np.arange(x0, x1, dtype=F32) - F32(cx))[None, :]
+        Y = (np.arange(y0, y1, dtype=F32) - F32(cy))[:, None]
+        return (slice(y0, y1), slice(x0, x1)), X, Y
+
+    def add(self, sl, v, col):
+        self.buf[sl] += v[..., None] * np.asarray(col, F32)
+
+    def blend(self, sl, rgb, alpha):
+        self.crisp[sl] &= alpha < 0.5
+        b = self.buf[sl]
+        b *= (1 - alpha)[..., None]
+        b += rgb * alpha[..., None]
+
+    def plot(self, x, y, col, inten=1.0, bil=False):
+        x = np.asarray(x, F32).ravel()
+        y = np.asarray(y, F32).ravel()
+        n = x.size
+        if n == 0:
+            return
+        w = np.broadcast_to(np.asarray(inten, F32), (n,)).astype(F32)
+        col = np.asarray(col, F32)
+        if bil:
+            x0, y0 = np.floor(x), np.floor(y)
+            fx, fy = x - x0, y - y0
+            X = np.concatenate([x0, x0 + 1, x0, x0 + 1])
+            Y = np.concatenate([y0, y0, y0 + 1, y0 + 1])
+            w = np.concatenate([(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]) * np.tile(w, 4)
+            if col.ndim == 2:
+                col = np.tile(col, (4, 1))
+        else:
+            X, Y = np.rint(x), np.rint(y)
+        ok = (X >= 0) & (X < self.W) & (Y >= 0) & (Y < self.H) & (w > 0.002)
+        if not ok.any():
+            return
+        flat = (Y[ok].astype(np.int64) * self.W + X[ok].astype(np.int64))
+        v = w[ok][:, None] * (col[ok] if col.ndim == 2 else col)
+        self.crisp.reshape(-1)[flat[w[ok] > 0.05]] = True
+        b = self.buf.reshape(-1, 3)
+        if flat.size > 1500:
+            for c in range(3):
+                b[:, c] += np.bincount(flat, v[:, c], minlength=b.shape[0]).astype(F32)
+        else:
+            np.add.at(b, flat, v)
+
+    def seg(self, x0, y0, x1, y1, col, inten=1.0):
+        n = int(max(abs(x1 - x0), abs(y1 - y0)) * 1.2) + 2
+        t = np.linspace(0, 1, n, dtype=F32)
+        self.plot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, col, inten)
+
+    def quantise(self, bgk):
+        """float canvas -> (glyph codepoints, fg uint8, bg uint8) per cell.
+        Reductions go row-block first (contiguous) because 5-D strided sums are ~10x slower."""
+        r, c, k = self.rows, self.cols, self.res
+        W = self.W
+        buf = self.buf
+        lum = buf @ LUMW                       # BLAS gemv is ~2x faster than a strided max over channels
+        crisp = self.crisp
+        if k > 1:
+            up = lambda a: np.repeat(np.repeat(a, k, 0), k, 1)
+            lum, crisp = up(lum), up(crisp)
+        on = (lum > self.thr) | crisp
+        # pack 2x4 dots: column pair per row (0..3) -> braille bit pattern via 4 small lookups
+        pr = on[:, 0::2].view(np.uint8) | (on[:, 1::2].view(np.uint8) << 1)
+        code = (ROWLUT[0][pr[0::4]] | ROWLUT[1][pr[1::4]] | ROWLUT[2][pr[2::4]] | ROWLUT[3][pr[3::4]])
+        cnt = POP[code]
+        rpc, cpc = 4 // k, 2 // k                 # canvas pixels per cell, vertically / horizontally
+        def blocks(a, ry, cx_):                 # sum ry x cx_ pixel blocks with plain slice adds (SIMD-friendly)
+            v = a[0::ry]
+            for i in range(1, ry):
+                v = v + a[i::ry]
+            o = v[:, 0::cx_]
+            for i in range(1, cx_):
+                o = o + v[:, i::cx_]
+            return o
+        tot = blocks(buf, rpc, cpc)
+        tm = np.maximum(np.maximum(tot[..., 0], tot[..., 1]), tot[..., 2])[..., None]
+        lon = np.clip(tm * (8.0 / (rpc * cpc)) / np.maximum(cnt, 1)[..., None], 0, 1)   # mean brightness of the lit dots
+        fg = tot / np.maximum(tm, 1e-4) * np.maximum(lon, 0.4)
+        bg = np.clip(self.pal.bg + (bgk / (rpc * cpc)) * tot, 0, 1)
+        has = code > 0
+        glyph = np.where(has, 0x2800 + code, 32).astype(np.uint32)
+        fg = np.where(has[..., None], fg, bg)
+        q = lambda a, m_: (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8) & m_   # coarse steps = hysteresis for free
+        return glyph, GAMMA85[q(fg, 0xFF)] & 0xF8, q(bg, 0xFC)
+
+
+# ───────────────────────────── diff renderer ─────────────────────────────
+
+
+_I = np.arange(1000)
+DIG = (np.stack([_I // 100, _I // 10 % 10, _I % 10], 1) + 48).astype(np.uint8)   # zero-padded 3-digit lookup
+
+
+def _dig(a):
+    return DIG[a]
+
+
+def _sgr(base, col):
+    out = np.empty((len(col), 19), np.uint8)
+    out[:, :7] = np.frombuffer(base, np.uint8)
+    out[:, 7:10], out[:, 11:14], out[:, 15:18] = _dig(col[:, 0]), _dig(col[:, 1]), _dig(col[:, 2])
+    out[:, 10] = out[:, 14] = 59
+    out[:, 18] = 109
+    return out
+
+
+class Renderer:
+    """Emits only changed cells; colour/cursor escapes only where they differ from the previous emitted cell."""
+
+    def __init__(self):
+        self.pg = None
+
+    @staticmethod
+    def pack(a):
+        return (a[..., 0].astype(np.uint32) << 16) | (a[..., 1].astype(np.uint32) << 8) | a[..., 2]
+
+    def encode(self, g, f, b):
+        rows, cols = g.shape
+        pre = b""
+        if self.pg is None or self.pg.shape != g.shape:
+            self.pg = np.full(g.shape, 0xFFFFFFFF, np.uint32)
+            self.pf = np.zeros(g.shape, np.uint32)
+            self.pb = np.zeros(g.shape, np.uint32)
+            pre = b"\x1b[0m\x1b[2J"
+        fp, bp = self.pack(f), self.pack(b)
+        blank = g == 32
+        diff = (g != self.pg) | (~blank & (fp != self.pf)) | (bp != self.pb)
+        idx = np.flatnonzero(diff.ravel())
+        if idx.size == 0:
+            return pre
+        self.pg[diff], self.pf[diff], self.pb[diff] = g[diff], fp[diff], bp[diff]
+        r, c = idx // cols, idx % cols
+        gv, fv, bv = g.ravel()[idx], f.reshape(-1, 3)[idx], b.reshape(-1, 3)[idx]
+        n = idx.size
+        bl = gv == 32
+        mv = np.ones(n, bool)
+        mv[1:] = ~((r[1:] == r[:-1]) & (c[1:] == c[:-1] + 1))
+        ar = np.arange(n)
+        last = np.maximum.accumulate(np.where(~bl, ar, -1))
+        pl = np.concatenate(([-1], last[:-1]))
+        nfg = ~bl & ((pl < 0) | (fv != fv[np.maximum(pl, 0)]).any(1))
+        nbg = np.ones(n, bool)
+        nbg[1:] = (bv[1:] != bv[:-1]).any(1)
+        gl = np.where(bl, 1, 3)
+        ln = gl + 10 * mv + 19 * nfg + 19 * nbg
+        end = np.cumsum(ln)
+        off = end - ln
+        out = np.empty(int(end[-1]), np.uint8)
+        k10, k19 = np.arange(10), np.arange(19)
+        o = off[mv]
+        m = np.empty((o.size, 10), np.uint8)
+        m[:, 0], m[:, 1], m[:, 5], m[:, 9] = 27, 91, 59, 72
+        m[:, 2:5], m[:, 6:9] = _dig(r[mv] + 1), _dig(c[mv] + 1)
+        out[o[:, None] + k10] = m
+        p = off + 10 * mv
+        out[p[nbg][:, None] + k19] = _sgr(b"\x1b[48;2;", bv[nbg])
+        p = p + 19 * nbg
+        out[p[nfg][:, None] + k19] = _sgr(b"\x1b[38;2;", fv[nfg])
+        p = p + 19 * nfg
+        out[p[bl]] = 32
+        nb = ~bl
+        pp, cp = p[nb], gv[nb].astype(np.uint32)
+        out[pp] = 0xE0 | (cp >> 12)
+        out[pp + 1] = 0x80 | ((cp >> 6) & 63)
+        out[pp + 2] = 0x80 | (cp & 63)
+        return pre + out.tobytes()
+
+
+def frame_to_ansi(g, f, b):
+    """Plain per-row SGR text (no cursor moves) for --snapshot / testing."""
+    lines = []
+    for y in range(g.shape[0]):
+        s, pf, pb = [], None, None
+        for x in range(g.shape[1]):
+            if pb is None or tuple(b[y, x]) != pb:
+                pb = tuple(b[y, x])
+                s.append("\x1b[48;2;%d;%d;%dm" % pb)
+            if g[y, x] != 32 and tuple(f[y, x]) != pf:
+                pf = tuple(f[y, x])
+                s.append("\x1b[38;2;%d;%d;%dm" % pf)
+            s.append(chr(g[y, x]))
+        lines.append("".join(s) + "\x1b[0m")
+    return "\n".join(lines) + "\n"
+
+
+# ───────────────────────────── scene helpers ─────────────────────────────
+class Stars:
+    """Parallax twinkling starfield."""
+
+    def __init__(self, rng, n=260):
+        self.p = rng.random((n, 2)).astype(F32)
+        self.d = rng.choice([0.25, 0.5, 1.0], n, p=[.5, .35, .15]).astype(F32)
+        self.ph = (rng.random(n) * 6.28).astype(F32)
+        self.fq = (0.8 + rng.random(n) * 2.2).astype(F32)
+        self.ci = rng.integers(0, 6, n)
+
+    def update(self, dt, vx=0.012):
+        self.p[:, 0] = (self.p[:, 0] - vx * self.d * dt) % 1.0
+
+    def draw(self, cv, t, gain=1.0):
+        tw = 0.55 + 0.45 * np.sin(t * self.fq + self.ph)
+        inten = (0.18 + 0.5 * self.d) * tw * gain
+        cols = mix(cv.pal.cur[2 + self.ci], cv.pal.fg, 0.55).astype(F32)
+        cv.plot(self.p[:, 0] * cv.W, self.p[:, 1] * cv.H, cols, inten)
+
+
+class Scene:
+    name = ""
+
+    def __init__(self, seed=1):
+        self.rng = np.random.default_rng(seed)
+        self.t = 0.0
+        self._size = None
+
+    def setup(self, cv):
+        pass
+
+    def update(self, dt, t):
+        self.t = t
+
+    def render(self, cv):
+        if self._size != (cv.W, cv.H):
+            self._size = (cv.W, cv.H)
+            self.setup(cv)
+        self.draw(cv)
+
+    def draw(self, cv):
+        pass
+
+    def click(self, x, y):
+        pass
+
+    def mouse(self, x, y):
+        pass
+
+
+def overlap_area(d, r1, r2):
+    if d >= r1 + r2:
+        return 0.0
+    if d <= abs(r1 - r2):
+        return math.pi * min(r1, r2) ** 2
+    a1 = r1 * r1 * math.acos((d * d + r1 * r1 - r2 * r2) / (2 * d * r1))
+    a2 = r2 * r2 * math.acos((d * d + r2 * r2 - r1 * r1) / (2 * d * r2))
+    a3 = 0.5 * math.sqrt((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+    return a1 + a2 - a3
+
+
+# ───────────────────────────── scene 1: orrery ─────────────────────────────
+class Orrery(Scene):
+    name = "orrery"
+    P, T0, S = 24.0, 12.0, 2.4                       # eclipse period, first peak, width (s)
+    AF = [.22, .35, .50, .64, .80, .97]
+    RF = [.016, .021, .022, .018, .036, .026]
+    RINGS = {2: 0.0, 4: 0.3}
+    MOONS = {1: [(2.6, 3.4, 0.0)], 3: [(2.8, 2.2, 1.0), (4.0, 1.5, 3.0)]}
+    SE = 0.38                                        # fixed tilt -> orbits and disc are a cacheable static layer
+
+    def moon_pos(self, t):
+        tau = (t - self.T0 - self.P * max(0, round((t - self.T0) / self.P))) / self.S
+        return (self.cx + self.rs * (0.75 * tau ** 3 + 0.4 * tau), self.cy + self.rs * 0.12 * tau, self.rs * 1.2)
+
+    def __init__(self, seed=1):
+        super().__init__(seed)
+        self.stars = Stars(self.rng, 260)
+        self.comets = []
+        self.next_comet = 5.0
+        self.c = 0.0
+        self.ph = self.rng.random(6) * 6.28
+        self.layer = None
+
+    def setup(self, cv):
+        self.cx, self.cy = cv.W / 2, cv.H / 2
+        self.amax = min(cv.W * 0.47, cv.H * 0.5 / 0.42)
+        self.rs = max(3.0, self.amax * 0.075)
+        self.comets = []
+        self.layer = None
+        self._pc = {}
+        self.a = np.array(self.AF, F32) * self.amax
+        self.rad = np.maximum(np.array(self.RF, F32) * self.amax * 2.3, 3.2)
+        rs = self.rs
+        # sun patch (glow + disc) is static apart from the eclipse dimming, so build it once
+        reg = cv.region(self.cx, self.cy, rs * 5.0)
+        self.sunreg = reg
+        if reg:
+            sl, X, Y = reg
+            d = np.hypot(X, Y) / rs
+            g = (0.55 / (1 + (d / 1.3) ** 3.0) + 0.25 * np.exp(-d / 2.2)) * (1 - sstep(3.4, 4.9, d))
+            self.sun_g = g
+            self.sun_d = d
+            self.sun_edge = np.clip(rs - d * rs + 0.5, 0, 1)
+            self.sun_nz = np.sqrt(np.clip(1 - d * d, 0, 1))
+            self.sun_key = None
+
+    def update(self, dt, t):
+        self.t = t
+        self.stars.update(dt, 0.0)
+        if self._size is None:
+            return
+        if t >= self.next_comet:
+            self.next_comet = t + self.rng.uniform(11, 20)
+            self.spawn_edge()
+        for cm in self.comets:
+            n = max(1, int(dt / 0.02))
+            h = dt / n
+            for _ in range(n):
+                d = cm["p"] - (self.cx, self.cy)
+                r = max(float(np.hypot(*d)), 8.0)
+                cm["v"] = cm["v"] - d / r ** 3 * (self.amax * 60.0 ** 2 * 0.55) * h
+                cm["p"] = cm["p"] + cm["v"] * h
+            cm["age"] += dt
+            cm["hist"].append(cm["p"].copy())
+            del cm["hist"][:-46]
+        W, H = self._size
+        self.comets = [c for c in self.comets if c["age"] < 45 and -80 < c["p"][0] < W + 80 and -80 < c["p"][1] < H + 80
+                       and np.hypot(*(c["p"] - (self.cx, self.cy))) > self.rs * 0.8]
+
+    def spawn_edge(self):
+        W, H = self._size
+        a = self.rng.uniform(0, 6.28)
+        p = np.array([W / 2 + math.cos(a) * W * 0.6, H / 2 + math.sin(a) * H * 0.7], F32)
+        tgt = np.array([self.cx, self.cy]) + self.rng.normal(0, self.amax * 0.35, 2)
+        d = tgt - p
+        v = d / np.hypot(*d) * self.rng.uniform(55, 80)
+        self.comets.append(dict(p=p, v=v.astype(F32), age=0.0, hist=[p.copy()]))
+
+    def click(self, x, y):
+        a = self.rng.uniform(0, 6.28)
+        v = np.array([math.cos(a), math.sin(a)], F32) * 75
+        self.comets.append(dict(p=np.array([x, y], F32), v=v, age=0.0, hist=[np.array([x, y], F32)]))
+
+    def wedge(self, x, y):
+        """Soft shadow cast by the moon towards the viewer (screen-down from the sun), widening = penumbra."""
+        dy = np.maximum(y - self.cy, 0)
+        w = self.rs * 1.1 + 0.22 * dy
+        return (y > self.cy) * (1 - sstep(w * 0.5, w * 1.3, np.abs(x - self.cx))) * np.exp(-dy / (self.amax * 0.7))
+
+    def bake(self, cv):
+        """static layer: dim stars, orbit lines, lit orbital disc."""
+        pal = cv.pal
+        cv.clear()
+        cx, cy, se = self.cx, self.cy, self.SE
+        keep = np.arange(len(self.stars.p)) % 4 != 0
+        st = self.stars
+        cols = mix(pal.cur[2 + st.ci[keep]], pal.fg, 0.5).astype(F32)
+        cv.plot(st.p[keep, 0] * cv.W, st.p[keep, 1] * cv.H, cols, (0.3 + 0.6 * st.d[keep]) * 0.8)
+        for i in range(6):
+            u = np.linspace(0, 6.2832, max(32, int(self.a[i] * 4)), dtype=F32)
+            cv.plot(cx + np.cos(u) * self.a[i], cy + np.sin(u) * self.a[i] * se, pal.acc(i), 0.62)
+        self.disc_static = self.disc_field(cv, 0.0)
+        cv.add((slice(0, cv.H), slice(0, cv.W)), self.disc_static, pal.sun)
+        self.layer = (cv.buf.copy(), cv.crisp.copy(), pal.cur.tobytes(), (cv.W, cv.H))
+        cv.clear()
+
+    def disc_field(self, cv, c):
+        """Soft sun-lit orbital disc, quarter resolution then upsampled."""
+        cx, cy, se, amax, rs = self.cx, self.cy, self.SE, self.amax, self.rs
+        h, wd = cv.H // 4 + 1, cv.W // 4 + 1
+        sx = (np.arange(wd, dtype=F32) * 4 + 2 - cx)[None, :]
+        sy = (np.arange(h, dtype=F32) * 4 + 2 - cy)[:, None]
+        rho = np.hypot(sx, sy / se)
+        disc = 0.07 * np.exp(-rho / (amax * 0.45)) * (1 - sstep(amax * 0.93, amax * 1.02, rho)) * (1 - np.exp(-rho / (rs * 2.5)))
+        if c > 0.005:
+            disc = disc * (1 - 0.9 * c) * (1 - 0.95 * c * self.wedge(sx + cx, sy + cy))
+        return np.repeat(np.repeat(disc, 4, 0), 4, 1)[:cv.H, :cv.W]
+
+    def draw(self, cv):
+        pal, t = cv.pal, self.t
+        cx, cy, amax, rs, se = self.cx, self.cy, self.amax, self.rs, self.SE
+        ce = math.sqrt(1 - se * se)
+        if self.layer is None or self.layer[2] != pal.cur.tobytes() or self.layer[3] != (cv.W, cv.H):
+            self.bake(cv)
+        np.copyto(cv.buf, self.layer[0])
+        np.copyto(cv.crisp, self.layer[1])
+        a, rad = self.a, self.rad
+        th = (2 * math.pi / 9.0) * (self.AF[0] / np.array(self.AF, F32)) ** 1.5 * t + self.ph
+        th[1] = (2 * math.pi * 2 / self.P) * (t - self.T0) + math.pi / 2     # planet 1 sits under the sun at every peak
+        PX, PY = (np.cos(th) * a).tolist(), (np.sin(th) * a).tolist()      # python floats: numpy scalar math is slow
+        th, rad = th.tolist(), rad.tolist()
+        mx, my, mr = self.moon_pos(t)
+        c = overlap_area(math.hypot(mx - cx, my - cy), rs, mr) / (math.pi * rs * rs)
+        self.c = c
+        lightK = 1 - 0.85 * c
+        # twinkling stars (a quarter of them; the rest are baked)
+        st = self.stars
+        tw = np.arange(len(st.p)) % 4 == 0
+        tv = 0.55 + 0.45 * np.sin(t * st.fq[tw] + st.ph[tw])
+        cv.plot(st.p[tw, 0] * cv.W, st.p[tw, 1] * cv.H, mix(pal.cur[2 + st.ci[tw]], pal.fg, 0.5).astype(F32),
+                (0.3 + 0.7 * st.d[tw]) * tv * (1 + 1.2 * c))
+        if c > 0.005:                                 # eclipse: relight the disc with the moon's shadow wedge
+            cv.buf += (self.disc_field(cv, c) - self.disc_static)[..., None] * pal.sun
+        self._q = {'trail': [], 'back': [], 'front': []}
+        sun_drawn = False
+        order = sorted(range(6), key=lambda i: PY[i])
+        for i in order:                     # trails and both ring halves are queued first, drawn in batched calls
+            self.draw_planet(cv, i, PX[i], PY[i], se, ce, rad[i], lightK, th[i], c, prep=True)
+        self._flush(cv, 'trail')
+        self._flush(cv, 'back')
+        for i in order:
+            if PY[i] > 0 and not sun_drawn:
+                self.draw_sun(cv, c)
+                sun_drawn = True
+            self.draw_planet(cv, i, PX[i], PY[i], se, ce, rad[i], lightK, th[i], c)
+        if not sun_drawn:
+            self.draw_sun(cv, c)
+        self._flush(cv, 'front')
+        # the dark moon in front of the sun
+        reg = cv.region(mx, my, mr + 2)
+        if reg:
+            sl, X, Y = reg
+            dist = np.hypot(X, Y)
+            nz = np.sqrt(np.clip(1 - (dist / mr) ** 2, 0, 1))
+            away = np.clip(-(X * (mx - cx) + Y * (my - cy)) / (mr * (math.hypot(mx - cx, my - cy) + 1e-3)), 0, 1)
+            limb = 0.9 * (1 - nz) ** 3 * (0.3 + 0.7 * away)
+            cv.blend(sl, (0.02 + limb)[..., None] * pal.hot, np.clip(mr - dist + 0.5, 0, 1))
+        # diamond ring: a bead on the sun's limb just before / after totality
+        d = math.hypot(mx - cx, my - cy) + 1e-6
+        bead = float(sstep(0.6, 0.95, c) * (1 - sstep(0.985, 1.0, c)))
+        if bead > 0.01:
+            bx, by = cx + (cx - mx) / d * rs, cy + (cy - my) / d * rs
+            reg = cv.region(bx, by, rs * 3.2)
+            if reg:
+                sl, X, Y = reg
+                dd = np.hypot(X, Y)
+                cv.add(sl, bead * (2.0 * np.exp(-(dd / (rs * 0.45)) ** 2) + 0.9 * np.exp(-dd / (rs * 1.1))), pal.hot)
+            for ang, ln in ((0, 3.6), (1.5708, 3.6), (0.785, 2.2), (2.356, 2.2)):
+                L = rs * ln * bead
+                cv.seg(bx - math.cos(ang) * L, by - math.sin(ang) * L, bx + math.cos(ang) * L, by + math.sin(ang) * L,
+                       pal.hot, 0.9 * bead)
+        for cm in self.comets:
+            self.draw_comet(cv, cm)
+
+    def draw_sun(self, cv, c):
+        pal, cx, cy, rs, t = cv.pal, self.cx, self.cy, self.rs, self.t
+        if not self.sunreg:
+            return
+        sl, X, Y = self.sunreg
+        d = self.sun_d
+        k = 1 - 0.92 * c
+        key = pal.cur.tobytes()
+        if self.sun_key != key:                     # colour ramp only changes with the palette
+            self.sun_key = key
+            self.sun_col = mix(pal.sun[None, None, :], pal.acc(0)[None, None, :], sstep(1.0, 5.0, d)[..., None]) * self.sun_g[..., None] * 1.3
+            self.sun_disc = (0.75 + 0.25 * self.sun_nz)[..., None] * pal.hot
+        cv.buf[sl] += self.sun_col * k
+        cc = float(sstep(0.5, 1.0, c))
+        if cc > 0.01:                               # corona: rays + streamers
+            reg = cv.region(cx, cy, rs * 6.0)
+            sl2, X2, Y2 = reg
+            d2 = np.hypot(X2, Y2) / rs
+            ang = np.arctan2(Y2, X2)
+            rays = 0.5 + 0.5 * (0.5 * np.sin(11 * ang + 0.4 * t) + 0.3 * np.sin(19 * ang - 0.3 * t) + 0.2 * np.sin(5 * ang + 0.2 * t))
+            sm = np.maximum(0, np.sin(2 * ang + 0.5 + 0.1 * t))
+            streamer = sm * sm * sm * sm
+            cor = (d2 > 0.9) * (np.exp(-(d2 - 1) / 1.1) * (0.35 + 1.0 * rays) + 0.9 * streamer * np.exp(-(d2 - 1) / 2.6)) * cc
+            cor = cor * (1 - sstep(4.2, 6.0, d2))
+            cv.add(sl2, cor * 2.0, pal.hot)
+        cv.blend(sl, self.sun_disc * (1 - 0.95 * c), self.sun_edge)
+
+    def _queue(self, key, x, y, col, w):
+        self._q[key].append((x, y, np.broadcast_to(np.asarray(col, F32), (len(x), 3)), np.broadcast_to(np.asarray(w, F32), (len(x),))))
+
+    def _flush(self, cv, key):
+        q = self._q[key]
+        if q:
+            cv.plot(np.concatenate([p[0] for p in q]), np.concatenate([p[1] for p in q]),
+                    np.concatenate([p[2] for p in q]), np.concatenate([p[3] for p in q]))
+        q.clear()
+
+    def draw_planet(self, cv, i, X, Y, se, ce, r, lightK, theta, c, prep=False):
+        pal = cv.pal
+        cx, cy = self.cx, self.cy
+        persp = 1 + 0.14 * Y * ce / self.amax
+        sx, sy = cx + X, cy + Y * se
+        r = r * persp
+        col = mix(pal.acc(i), pal.hot, 0.1)
+        j = np.arange(16, dtype=F32)
+        tt = theta - j * 0.05
+        a = math.hypot(X, Y)
+        ring = self.RINGS.get(i)
+        if prep:
+            self._queue('trail', cx + np.cos(tt) * a, cy + np.sin(tt) * a * se, col, 0.55 * (1 - j / 16) ** 1.3)
+            if ring is not None:
+                self.draw_ring(cv, sx, sy, r, se, col, ring, back=True)
+                self.draw_ring(cv, sx, sy, r, se, col, ring, back=False)
+            return
+        shade_k = 1.0 - 0.93 * c * float(self.wedge(sx, sy))      # inside the moon's shadow cone
+        # sphere shading depends only on (radius, light angle): cache the lit image, apply scalars per frame
+        rq, tq = max(3, int(r * 2 + 0.5)), int((theta % 6.2832) / 6.2832 * 48)
+        ent = self._pc.get((rq, tq, i))
+        if ent is None:
+            rr, N = rq / 2.0, int(rq / 2.0) + 2
+            Xs = np.arange(-N, N + 1, dtype=F32)[None, :]
+            Ys = np.arange(-N, N + 1, dtype=F32)[:, None]
+            dist = np.hypot(Xs, Ys)
+            Xn, Yn = Xs / rr, Ys / rr
+            nz = np.sqrt(np.clip(1 - Xn * Xn - Yn * Yn, 0, 1))
+            tc = (tq + 0.5) / 48 * 6.2832
+            L = np.array([-math.cos(tc), -math.sin(tc) * se, -math.sin(tc) * ce])
+            L = L / np.linalg.norm(L)
+            nl = Xn * L[0] + Yn * L[1] + nz * L[2]
+            lam = sstep(-0.08, 0.3, nl) * (0.55 + 0.45 * np.clip(nl, 0, 1))      # clear terminator
+            lxy = math.hypot(L[0], L[1]) + 1e-6
+            rim = 0.7 * (1 - nz) ** 2.5 * np.clip((Xn * L[0] + Yn * L[1]) / lxy + 0.2, 0, 1)
+            band = 1 + (0.14 * np.sin(Yn * 9 + i) if i in (2, 4) else 0)
+            ent = self._pc[(rq, tq, i)] = (((lam + rim) * band).astype(F32), np.clip(rr - dist + 0.5, 0, 1).astype(F32), N)
+        lit, alpha, N = ent
+        ix, iy = int(sx + 0.5), int(sy + 0.5)
+        x0, x1, y0, y1 = max(0, ix - N), min(cv.W, ix + N + 1), max(0, iy - N), min(cv.H, iy + N + 1)
+        if x0 < x1 and y0 < y1:
+            sl = (slice(y0, y1), slice(x0, x1))
+            ls = (slice(y0 - iy + N, y1 - iy + N), slice(x0 - ix + N, x1 - ix + N))
+            cv.blend(sl, (0.07 + lit[ls] * (lightK * shade_k))[..., None] * col, alpha[ls])
+        for (mr_, mw, mph) in self.MOONS.get(i, []):
+            ang = mw * self.t + mph
+            mx_, my_ = sx + math.cos(ang) * r * mr_, sy + math.sin(ang) * r * mr_ * 0.4
+            mrad = max(1.5, r * 0.32)
+            reg = cv.region(mx_, my_, mrad + 1)
+            if reg:
+                sl, Xs, Ys = reg
+                dist = np.hypot(Xs, Ys)
+                lit = np.clip(0.3 + 0.7 * ((Xs * (-X) + Ys * (-Y * se)) / (mrad * math.hypot(X, Y) + 1e-6) * 0.5 + 0.5), 0, 1)
+                cv.blend(sl, (lit * lightK * shade_k * 0.9 + 0.1)[..., None] * pal.fg, np.clip(mrad - dist + 0.5, 0, 1))
+
+    _RU = np.linspace(0, 6.2832, 120, dtype=F32)
+    _RC, _RS = np.cos(_RU), np.sin(_RU)
+
+    def draw_ring(self, cv, sx, sy, r, se, col, tilt, back):
+        e = max(se * 1.1, 0.07)
+        m = (self._RS <= 0) if back else (self._RS > 0)
+        ca, sa = math.cos(tilt - 0.35), math.sin(tilt - 0.35)
+        for k, inten in ((1.75, 0.8), (2.05, 0.6), (2.3, 0.4)):
+            xs, ys = self._RC[m] * r * k, self._RS[m] * r * k * e
+            self._queue('back' if back else 'front', sx + xs * ca - ys * sa, sy + xs * sa + ys * ca, col, inten * (0.6 if back else 1.0))
+
+    def draw_comet(self, cv, cm):
+        pal = cv.pal
+        h = np.array(cm["hist"], F32)
+        n = len(h)
+        fade = (np.arange(n, dtype=F32) / max(n - 1, 1)) ** 1.8
+        cv.plot(h[:, 0], h[:, 1], pal.hot, fade, bil=True)
+        p = cm["p"]
+        away = p - (self.cx, self.cy)
+        dist = float(np.hypot(*away)) + 1e-3
+        u = away / dist
+        L = float(np.clip(2600 / dist, 8, 70))
+        s = np.linspace(0, L, int(L * 1.5), dtype=F32)
+        wob = np.sin(s * 0.3 + self.t * 3) * 0.6
+        cv.plot(p[0] + u[0] * s - u[1] * (s * 0.03 + wob), p[1] + u[1] * s + u[0] * (s * 0.03 + wob),
+                mix(pal.hot, pal.acc(3), 0.4), 1.0 * (1 - s / L) ** 1.6)
+        reg = cv.region(p[0], p[1], 6)
+        if reg:
+            sl, X, Y = reg
+            d = np.hypot(X, Y)
+            cv.add(sl, 1.4 * np.exp(-(d / 1.3) ** 2) + 0.5 * np.exp(-d / 2.5), pal.hot)
+
+
+# ───────────────────────────── scene 2: eye ─────────────────────────────
+class Eye(Scene):
+    name = "eye"
+
+    def __init__(self, seed=2):
+        super().__init__(seed)
+        self.stars = Stars(self.rng, 90)
+        self.g = np.zeros(2)
+        self.target = np.zeros(2)
+        self.next_sacc = 1.0
+        self.next_blink = 2.5
+        self.blink_t = None
+        self.mouse_pos = None
+        self.mouse_t = -99.0
+        self.flash = 0.0
+        self.fixed_gaze = None
+        self.fixed_blink = None
+        self.k = 0.0
+
+    def setup(self, cv):
+        self.cx, self.cy = cv.W / 2, cv.H / 2 + cv.H * 0.02
+        self.a = min(cv.W * 0.43, cv.H * 0.78)
+        self.hu, self.hl = self.a * 0.5, self.a * 0.3
+
+    def mouse(self, x, y):
+        self.mouse_pos = (x, y)
+        self.mouse_t = self.t
+
+    def click(self, x, y):
+        self.blink_t = 0.0
+        self.flash = 1.0
+        self.mouse(x, y)
+
+    def update(self, dt, t):
+        self.t = t
+        self.stars.update(dt, 0.004)
+        if self.fixed_gaze is not None:
+            self.g = np.array(self.fixed_gaze, float)
+        else:
+            if self.mouse_pos and t - self.mouse_t < 6 and self._size:
+                W, H = self._size
+                tg = np.array([(self.mouse_pos[0] - self.cx) / (W * 0.42), (self.mouse_pos[1] - self.cy) / (H * 0.42)])
+                n = np.hypot(*tg)
+                self.target = tg / n if n > 1 else tg
+                rate = 12
+            else:
+                if t >= self.next_sacc:
+                    self.next_sacc = t + self.rng.uniform(0.8, 2.8)
+                    self.target = np.zeros(2) if self.rng.random() < 0.25 else self.rng.uniform(-1, 1, 2) * (0.95, 0.7)
+                rate = 20
+            self.g += (self.target - self.g) * (1 - math.exp(-dt * rate))
+        if self.fixed_blink is not None:
+            self.k = self.fixed_blink
+        else:
+            if self.blink_t is None and t >= self.next_blink:
+                self.blink_t = 0.0
+                self.next_blink = t + self.rng.uniform(2.5, 6.5) * (0.25 if self.rng.random() < 0.15 else 1)
+            if self.blink_t is not None:
+                self.blink_t += dt
+                b = self.blink_t
+                self.k = float(sstep(0, 0.09, b)) if b < 0.09 else float(1 - sstep(0.09, 0.3, b))
+                if b > 0.3:
+                    self.blink_t, self.k = None, 0.0
+        self.flash = max(0.0, self.flash - dt * 1.2)
+
+    def lids(self, xs, t, k, gy):
+        """upper/lower lid curves (y relative to the eye centre) sampled at xs."""
+        a, hu, hl = self.a, self.hu, self.hl
+        u = np.clip(xs / a, -1, 1)
+        s = np.clip(1 - u * u, 0, 1)
+        open_ = 0.95 - 0.1 * max(0.0, gy) + 0.08 * max(0.0, -gy)
+        yu_open = -hu * open_ * s ** 1.05 * (1 + 0.12 * u)
+        yl_open = hl * s ** 0.95 * (1 - 0.1 * u)
+        yl = yl_open * (1 - 0.22 * k)
+        yu = yu_open + (yl_open * 0.7 - yu_open) * k
+        yc = (yu_open - hu * 0.2 * s ** 0.8) + ((yu - hu * 0.12 * s ** 0.8) - (yu_open - hu * 0.2 * s ** 0.8)) * k
+        return s, yu, yl, yc
+
+    def draw(self, cv):
+        pal, t = cv.pal, self.t
+        self.stars.draw(cv, t, 0.7)
+        cx, cy, a, hu, hl = self.cx, self.cy, self.a, self.hu, self.hl
+        gx, gy = self.g
+        k = self.k
+        # fields at half resolution (they're smooth; the dithering hides it), lines drawn as curves
+        x0, x1 = max(0, int(cx - a - 2)), min(cv.W, int(cx + a + 3))
+        y0, y1 = max(0, int(cy - hu * 1.3)), min(cv.H, int(cy + hl * 1.3))
+        if x0 >= x1 or y0 >= y1:
+            return
+        R = a * 0.33
+        ix = gx * a * 0.55
+        iy = gy * a * 0.17 - hu * 0.02
+        key = (round(float(gx), 2), round(float(gy), 2), round(k, 2), round(0.5 + 0.5 * math.sin(t * 0.55), 2),
+               round(self.flash, 1), cv.pal.cur.tobytes(), cv.W, cv.H)
+        if getattr(self, '_ukey', None) != key:
+            self._ukey = key
+            xs = np.arange(x0, x1, 2, dtype=F32) + 0.5 - F32(cx)
+            Y = (np.arange(y0, y1, 2, dtype=F32) + 0.5 - F32(cy))[:, None]
+            s, yu, yl, yc = self.lids(xs, t, k, gy)
+            sq = lambda y_: np.sqrt(1 + np.gradient(y_, 2.0) ** 2)
+            du = (Y - yu[None, :]) / sq(yu)[None, :]
+            dl = (yl[None, :] - Y) / sq(yl)[None, :]
+            inside = (np.clip(du / 2 + 0.5, 0, 1) * np.clip(dl / 2 + 0.5, 0, 1)) * (np.abs(xs) < a)[None, :]
+            ao = 0.3 + 0.7 * sstep(0, 26, du) * (0.5 + 0.5 * sstep(0, 12, dl))
+            rgb = ((0.26 + 0.4 * s[None, :]) * (0.8 + 0.2 * sstep(-hl, hl, -Y)) * ao)[..., None] * mix(pal.fg, pal.acc(1), 0.15)
+            # iris + pupil + highlight on a small patch around the iris
+            R = a * 0.33
+            ix = gx * a * 0.55
+            iy = gy * a * 0.17 - hu * 0.02
+            dil = 0.5 + 0.5 * math.sin(t * 0.55)
+            pr = 0.26 + 0.12 * dil + 0.12 * self.flash
+            px0, px1 = int(cx + ix - R * 1.3), int(cx + ix + R * 1.3) + 2
+            py0, py1 = int(cy + iy - R * 1.3), int(cy + iy + R * 1.3) + 2
+            px0, py0 = max(px0, x0) // 2 * 2, max(py0, y0) // 2 * 2
+            px1, py1 = min(px1, x1), min(py1, y1)
+            if px1 - px0 > 2 and py1 - py0 > 2:
+                Xi = (np.arange(px0, px1, 2, dtype=F32) + 0.5 - F32(cx + ix))[None, :]
+                Yi = (np.arange(py0, py1, 2, dtype=F32) + 0.5 - F32(cy + iy))[:, None]
+                ly, lx = slice((py0 - y0) // 2, (py0 - y0) // 2 + Yi.shape[0]), slice((px0 - x0) // 2, (px0 - x0) // 2 + Xi.shape[1])
+                du_s, ao_s = du[ly, lx], ao[ly, lx]
+                rr = np.hypot(Xi, Yi)
+                n = rr / R
+                ang = np.arctan2(Yi, Xi)
+                fib = 0.5 + 0.5 * np.sin(ang * 34 + 2.4 * np.sin(ang * 7 + n * 5))
+                fib2 = 0.5 + 0.5 * np.sin(ang * 15 - n * 11 + 1.7)
+                tex = 0.25 + 0.5 * fib + 0.4 * fib2 * (1 - n)
+                collar = np.exp(-((n - pr - 0.1) / 0.07) ** 2)
+                ic = mix(pal.acc(2), pal.acc(0), sstep(pr, 1.0, n)[..., None])
+                ic = mix(ic, pal.acc(4), (sstep(0.55, 0.95, n) * 0.5)[..., None])
+                iv = (0.45 + 0.55 * tex) * (1 - 0.92 * sstep(0.8, 0.98, n)) + 0.7 * collar
+                pup = sstep(pr - 0.03, pr + 0.035, n)
+                irgb = np.clip(ic * iv[..., None], 0, 1.3) * ((0.22 + 0.78 * sstep(0, 20, du_s)) * pup)[..., None]
+                im = np.clip(R - rr + 1.0, 0, 1)
+                halo = np.exp(-np.maximum(rr - R, 0) / (R * 0.35)) * (rr > R) * 0.22 * (1 - sstep(1.05, 1.3, n))
+                rgb[ly, lx] = (rgb[ly, lx] * (1 - im)[..., None] + irgb * im[..., None]
+                               + (halo * ao_s)[..., None] * pal.acc(2) * 0.8)
+            rgb = rgb * inside[..., None]
+            up = np.repeat(np.repeat(rgb, 2, 0), 2, 1)[:y1 - y0, :x1 - x0]
+            self._up = up
+        up = self._up
+        cv.buf[y0:y1, x0:x1] += up
+        # highlight: soft dot + tiny window with panes at full resolution, fixed relative to the light not the gaze
+        sub = cv.region(cx + ix - R * 0.36 + gx * R * 0.1, cy + iy - R * 0.4, R * 0.3)
+        if sub:
+            sl, Xh, Yh = sub
+            spec = np.exp(-(np.hypot(Xh, Yh) / (R * 0.12)) ** 2) * 0.6
+            wx, wy = Xh - R * 0.02, Yh + R * 0.02
+            win = (np.abs(wx) < R * 0.2) & (np.abs(wy) < R * 0.15) & (np.abs(wx) > R * 0.045) & (np.abs(wy) > R * 0.045)
+            cv.add(sl, np.maximum(spec * 1.6, win * 2.0) * (1 - float(sstep(0.15, 0.5, k))), pal.hot)
+        cv.plot([cx + ix + R * 0.4], [cy + iy + R * 0.42], pal.fg, 0.8 * (1 - float(sstep(0.15, 0.5, k))))
+        # lid outlines, crease and lashes as crisp curves
+        xf = np.arange(-a, a + 0.1, 0.25, dtype=F32)
+        _, yuf, ylf, ycf = self.lids(xf, t, k, gy)
+        cv.plot(cx + xf, cy + yuf, pal.fg, 1.0)
+        cv.plot(cx + xf, cy + yuf + 1, pal.fg, 0.55)
+        cv.plot(cx + xf, cy + ylf, pal.fg, 0.8)
+        keep = np.abs(xf) < a * 0.96
+        cv.plot((cx + xf)[keep][::3], (cy + ycf)[keep][::3], pal.fg, 0.45 * (1 - 0.6 * k))
+        qs = np.linspace(0.45, 0.97, 7, dtype=F32)
+        _, yq, _, _ = self.lids(qs * a, t, k, gy)
+        Ln = a * 0.07 * (1.1 - 0.4 * qs) * (1 - 0.3 * k)
+        nx, ny = 0.55 * qs + 0.1, -np.ones_like(qs)
+        nn = np.hypot(nx, ny)
+        tt = np.linspace(0, 1, 10, dtype=F32)[None, :]
+        lx = cx + qs[:, None] * a + (nx / nn * Ln)[:, None] * tt
+        ly = cy + yq[:, None] + (ny / nn * Ln)[:, None] * tt
+        cv.plot(lx, ly, pal.fg, 0.7)
+
+
+# ───────────────────────────── scene 3: globe ─────────────────────────────
+def rotx(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], F32)
+
+
+def roty(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], F32)
+
+
+def rotz(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], F32)
+
+
+class Globe(Scene):
+    name = "globe"
+
+    def __init__(self, seed=3):
+        super().__init__(seed)
+        self.stars = Stars(self.rng, 120)
+        lat = np.radians(np.arange(-75, 76, 15))
+        lon = np.radians(np.arange(0, 360, 3))
+        a = [np.stack([np.cos(la) * np.cos(lon), np.sin(la) * np.ones_like(lon), np.cos(la) * np.sin(lon)], 1) for la in lat]
+        lat2 = np.radians(np.arange(-90, 91, 3))
+        b = [np.stack([np.cos(lat2) * np.cos(lo), np.sin(lat2), np.cos(lat2) * np.sin(lo)], 1) for lo in np.radians(np.arange(0, 360, 15))]
+        self.grid = np.vstack(a + b).astype(F32)
+        n = 6500
+        i = np.arange(n) + 0.5
+        phi = np.arccos(1 - 2 * i / n)
+        th = math.pi * (1 + 5 ** 0.5) * i
+        self.land = np.stack([np.cos(th) * np.sin(phi), np.cos(phi), np.sin(th) * np.sin(phi)], 1).astype(F32)
+        self.nk = self.rng.normal(size=(6, 3)).astype(F32)
+        self.nk /= np.linalg.norm(self.nk, axis=1, keepdims=True)
+        self.nph = (self.rng.random(6) * 6.28).astype(F32)
+        self.nw = (self.rng.uniform(0.04, 0.12, 6) * self.rng.choice([-1, 1], 6)).astype(F32)
+        self.ripples = []
+        self.M = np.eye(3, dtype=F32)
+        self.sat = 0.0
+        self.Ld = np.array([-0.5, 0.45, 0.75], F32)
+        self.Ld /= np.linalg.norm(self.Ld)
+
+    def setup(self, cv):
+        self.cx, self.cy = cv.W / 2, cv.H / 2
+        self.R = min(cv.H * 0.4, cv.W * 0.3)
+
+    def update(self, dt, t):
+        self.t = t
+        self.stars.update(dt, 0.006)
+        self.ripples = [(s, a + dt) for s, a in self.ripples if a < 2.6]
+
+    def click(self, x, y):
+        v = np.array([(x - self.cx) / self.R, (y - self.cy) / self.R], F32)
+        n = float(np.hypot(*v))
+        if n > 0.98:
+            v = v / n * 0.98
+        p = np.array([v[0], -v[1], math.sqrt(max(0, 1 - float(v @ v)))], F32)
+        self.ripples.append((self.M.T @ p, 0.0))
+
+    def project(self, P, R, f=3.4):
+        q = P @ self.M.T
+        z = q[:, 2]
+        s = f / (f - z)
+        return self.cx + q[:, 0] * R * s, self.cy - q[:, 1] * R * s, z, q
+
+    def draw(self, cv):
+        pal, t = cv.pal, self.t
+        self.stars.draw(cv, t, 0.7)
+        R, cx, cy = self.R, self.cx, self.cy
+        self.M = rotz(0.06 * math.sin(0.17 * t)) @ rotx(0.38 + 0.07 * math.sin(0.31 * t)) @ roty(0.28 * t)
+        # atmosphere + faint shaded body: static for a given palette/size, so baked once
+        key = (pal.cur.tobytes(), cv.W, cv.H)
+        if getattr(self, "_atm_key", None) != key:
+            self._atm_key, self._atm = key, None
+            reg = cv.region(cx, cy, R * 1.5)
+            if reg:
+                sl, X, Y = reg
+                d = np.hypot(X, Y) / R
+                nz = np.sqrt(np.clip(1 - d * d, 0, 1))
+                lam = np.clip((X / R) * self.Ld[0] - (Y / R) * self.Ld[1] + nz * self.Ld[2], 0, 1)
+                body = (d < 1) * (0.02 + 0.07 * lam)
+                rim = np.exp(-((d - 1.02) / 0.03) ** 2) * (0.1 + 0.3 * np.clip(0.5 + 0.5 * ((X / R) * self.Ld[0] - (Y / R) * self.Ld[1]), 0, 1))
+                glow = np.exp(-np.maximum(d - 1, 0) / 0.12) * (d > 1) * 0.2
+                self._atm = (sl, (body[..., None] * pal.acc(4) + (rim + glow)[..., None] * mix(pal.acc(2), pal.fg, 0.3)).astype(F32))
+        if self._atm:
+            cv.buf[self._atm[0]] += self._atm[1]
+        # drifting continents: smooth noise field, points fade in/out as it moves
+        if getattr(self, "_pt", None) is None or t - self._pt_t > 0.4 or t < self._pt_t:      # continents drift slowly: refresh 2.5x/s
+            f = np.zeros(len(self.land), F32)
+            for k in range(6):
+                f += np.sin(3.8 * (self.land @ self.nk[k]) + self.nph[k] + self.nw[k] * t * 6)
+            q66 = float(np.quantile(f, 0.62))
+            land_b = sstep(q66 - 0.2, q66 + 0.2, f)
+            keep = land_b > 0.04
+            ng = len(self.grid)
+            P = np.vstack([self.grid, self.land[keep]])
+            base = np.concatenate([np.full(ng, 0.8, F32), 0.95 + 0.3 * land_b[keep]])
+            isl = np.concatenate([np.zeros(ng), np.ones(keep.sum())]).astype(F32)
+            self._pt, self._pt_t = (P, base, isl), t
+        P, base, isl = self._pt
+        x, y, z, q = self.project(P, R)
+        vis = z > -0.12
+        x, y, z, q, P, base, isl = x[vis], y[vis], z[vis], q[vis], P[vis], base[vis], isl[vis]
+        lam = np.clip(q @ self.Ld, 0, 1)
+        depth = 0.12 + 0.88 * ((z + 1) / 2) ** 1.5
+        b = base * depth * (0.55 + 0.45 * lam)
+        for src, age in self.ripples:
+            ang = np.arccos(np.clip(P @ src, -1, 1))
+            wave = np.exp(-((ang - 1.7 * age) / 0.12) ** 2) * max(0.0, 1 - age / 2.6)
+            b = b + 1.6 * wave * depth
+        c_land = mix(pal.acc(0), pal.hot, 0.3)
+        c_grid = mix(pal.acc(3), pal.fg, 0.1) * 0.8
+        cols = c_grid[None, :] * (1 - isl)[:, None] + c_land[None, :] * isl[:, None]
+        if self.ripples:
+            wsum = np.clip(b - base * depth * (0.55 + 0.45 * lam), 0, 1)[:, None]
+            cols = mix(cols, pal.fg[None, :], wsum)
+        cv.plot(x, y, cols, b)
+        # orbit ring with satellite + trail
+        om = rotz(0.55) @ rotx(1.12)
+        self.sat = 0.6 * t
+        u = np.linspace(0, 6.2832, 220, dtype=F32)
+        ring = np.stack([np.cos(u), np.zeros_like(u), np.sin(u)], 1) * 1.55
+        ring = ring @ om.T
+        oc = pal.fg
+        s_ = 3.4 / (3.4 - ring[:, 2])
+        rz = ring[:, 2]
+        occl = ((np.hypot(ring[:, 0], ring[:, 1]) < 1.0) & (rz < 0)) * 0.85
+        cv.plot(cx + ring[:, 0] * R * s_, cy - ring[:, 1] * R * s_, oc,
+                (0.12 + 0.3 * (rz + 1.6) / 3.2) * (1 - occl))
+        tt = self.sat - np.arange(40, dtype=F32) * 0.025
+        tp = np.stack([np.cos(tt), np.zeros_like(tt), np.sin(tt)], 1) * 1.55 @ om.T
+        ts = 3.4 / (3.4 - tp[:, 2])
+        occ = ((np.hypot(tp[:, 0], tp[:, 1]) < 1.0) & (tp[:, 2] < 0)) * 0.85
+        cv.plot(cx + tp[:, 0] * R * ts, cy - tp[:, 1] * R * ts, pal.acc(2), (1 - np.arange(40) / 40.0) ** 1.5 * 0.9 * (1 - occ), bil=True)
+        sp = tp[0]
+        sx, sy = cx + sp[0] * R * ts[0], cy - sp[1] * R * ts[0]
+        vis = 0.2 if occ[0] > 0 else 1.0
+        cv.plot([sx, sx - 1, sx + 1, sx, sx], [sy, sy, sy, sy - 1, sy + 1], pal.fg, 1.0 * vis)
+        cv.plot([sx - 3, sx + 3], [sy, sy], pal.fg, 0.5 * vis)
+
+
+# ───────────────────────────── scene 4: tunnel ─────────────────────────────
+class Tunnel(Scene):
+    name = "tunnel"
+    SP = 0.5
+    ZMAX = 7.0
+
+    def __init__(self, seed=4):
+        super().__init__(seed)
+        n = 90
+        self.pa = self.rng.uniform(0, 6.28, n).astype(F32)
+        self.pr = self.rng.uniform(0.15, 0.95, n).astype(F32)
+        self.pz = self.rng.uniform(0.3, self.ZMAX, n).astype(F32)
+        self.pc = self.rng.integers(0, 6, n)
+        self.zc = 0.0
+        self.bursts = []
+
+    def setup(self, cv):
+        self.f = cv.H * 0.95
+
+    def update(self, dt, t):
+        self.t = t
+        v = 1.7
+        self.zc += v * dt
+        self.pz -= v * 1.4 * dt
+        low = self.pz < 0.25
+        self.pz[low] += self.ZMAX - 0.25
+        self.pa[low] = self.rng.uniform(0, 6.28, low.sum())
+        self.bursts = [(z + 9 * dt, a + dt) for z, a in self.bursts if z < self.ZMAX]
+
+    def click(self, x, y):
+        self.bursts.append((0.3, 0.0))
+
+    def path(self, zw):
+        t = self.t
+        return 0.34 * np.sin(0.33 * zw + 0.2 * t), 0.22 * np.sin(0.27 * zw + 0.31 * t + 1.0)
+
+    def draw(self, cv):
+        pal, t = cv.pal, self.t
+        W, H = cv.W, cv.H
+        cxs, cys = W / 2 + 0.05 * W * math.sin(0.4 * t), H / 2 + 0.03 * H * math.sin(0.33 * t + 1)
+        roll = 0.1 * math.sin(0.21 * t)
+        cr, sr = math.cos(roll), math.sin(roll)
+        camx, camy = self.path(self.zc)
+
+        def proj(zrel, ox, oy, px, py):
+            s = self.f / zrel
+            dx, dy = (ox + px - camx) * s, (oy + py - camy) * s
+            return cxs + dx * cr - dy * sr, cys + dx * sr + dy * cr
+
+        beat_t = t * 0.75
+        n0 = int(math.ceil((self.zc + 0.25) / self.SP))
+        n1 = int((self.zc + self.ZMAX) // self.SP)
+        ids = np.arange(n0, n1 + 1)
+        Q = []
+        for nid in ids[::-1]:
+            zw = nid * self.SP
+            z = zw - self.zc
+            ph = (beat_t - z * 0.09) % 1.0
+            beat = math.exp(-6 * ph)
+            ox, oy = self.path(zw)
+            rr = 1.0 * (1 + 0.06 * beat)
+            rpx = rr * self.f / z
+            npts = int(np.clip(rpx * 3.0, 28, 1400))
+            u = np.linspace(0, 6.2832, npts, endpoint=False, dtype=F32)
+            rot = nid * 0.37 + t * 0.18
+            gate = 0.7 + 0.3 * np.cos(4 * (u - rot))
+            px, py = np.cos(u) * rr, np.sin(u) * rr
+            x, y = proj(z, ox, oy, px, py)
+            fog = 2.0 * (1 - z / (self.ZMAX + 0.3)) ** 1.5 * float(sstep(0.22, 0.9, z))
+            col = mix(pal.acc(int(nid) % 3), pal.hot, 0.25 + 0.6 * beat)
+            Q.append((x, y, np.broadcast_to(col, (len(x), 3)), np.clip(fog * gate * (0.8 + 0.9 * beat), 0, 1.2)))
+        # streaking particles: 5 samples per particle along its path, one batched plot with the rings
+        js = np.arange(5, dtype=F32)[:, None]
+        zz = (self.pz[None, :] + js * 0.07).ravel()
+        ox, oy = self.path(self.zc + zz)
+        pa, pr = np.tile(self.pa, 5), np.tile(self.pr, 5)
+        x, y = proj(zz, ox, oy, np.cos(pa) * pr, np.sin(pa) * pr)
+        fogp = np.clip(1 - zz / self.ZMAX, 0, 1) * np.repeat(1 - np.arange(5) / 5.0, len(self.pz)) * sstep(0.2, 0.6, zz)
+        pc = mix(pal.cur[2 + np.tile(self.pc, 5)], pal.hot, 0.5).astype(F32)
+        Q.append((x, y, pc, 1.5 * fogp))
+        cv.plot(np.concatenate([q[0] for q in Q]), np.concatenate([q[1] for q in Q]),
+                np.concatenate([q[2] for q in Q]), np.concatenate([q[3] for q in Q]))
+        for zb, age in self.bursts:
+            ox, oy = self.path(self.zc + zb)
+            u = np.linspace(0, 6.2832, 360, endpoint=False, dtype=F32)
+            x, y = proj(zb, ox, oy, np.cos(u) * 1.0, np.sin(u) * 1.0)
+            cv.plot(x, y, pal.fg, max(0, 1 - age / 0.95) * 1.2 * float(sstep(0, 0.1, zb)), bil=True)
+
+
+SCENE_CLS = dict(orrery=Orrery, eye=Eye, globe=Globe, tunnel=Tunnel)
+
+
+# ───────────────────────────── terminal + app ─────────────────────────────
+ENTER = "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[2J"
+LEAVE = "\x1b[?2026l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l"
+MOUSE_RE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+HELP = ["eclipse", "", "←/→ n/p   scene", "space     pause", "+ / -     speed", "c         auto-cycle",
+        "f         fps counter", "click      ripple", "q / Esc   quit", "", "any key to close"]
+
+
+class App:
+    LOAD = 0.3      # target share of one core: above it, halve the render resolution, then lower fps
+
+    def __init__(self, args):
+        self.args = args
+        self.pal = Palette(args.mono, contrast=args.contrast)
+        self.fps_target = args.fps
+        self.fps = float(args.fps)
+        self.speed = args.speed
+        self.paused = False
+        self.cycle = not args.no_cycle and args.scene is None
+        self.show_fps = False
+        self.help = False
+        self.running = True
+        self.names = list(SCENES) if args.scene is None else [args.scene]
+        self.idx = 0
+        self.scene = self.make(self.names[0])
+        self.nxt = None
+        self.trans = 0.0
+        self.trans_len = 2.0
+        self.age = 0.0
+        self.since_cycle = 0.0
+        self.hud_t = 0.0
+        self.cv = self.cv2 = None
+        self.res = 1
+        self.fast_for = 0.0
+        self.rend = Renderer()
+        self.inbuf = b""
+        self.tty_in = False
+        self.cost = 0.0
+        self.slow_for = 0.0
+        self.stats_frames = 0
+        self.stats_bytes = 0
+        self.winch = False
+        self.stats_path = os.environ.get("ECLIPSE_STATS")
+        self.last_fps_shown = 0.0
+        self.real_fps = 0.0
+
+    def make(self, name):
+        return SCENE_CLS[name](seed=int(time.time()) % 1000 + len(name))
+
+    # --- input
+    def switch(self, d):
+        if len(SCENES) < 2:
+            return
+        self.idx = (self.idx + d) % len(self.names) if self.args.scene is None else self.idx
+        if self.args.scene is not None:
+            i = (SCENES.index(self.names[0]) + d) % len(SCENES)
+            self.names = [SCENES[i]]
+        self.nxt = self.make(self.names[self.idx])
+        self.trans, self.trans_len = 0.0001, 1.1
+        self.since_cycle = 0.0
+        self.hud_t = 0.0
+
+    def key(self, k):
+        if self.help:
+            self.help = False
+            return
+        if k in ("q", "ESC"):
+            self.running = False
+        elif k in ("RIGHT", "n"):
+            self.switch(1)
+        elif k in ("LEFT", "p"):
+            self.switch(-1)
+        elif k == " ":
+            self.paused = not self.paused
+        elif k in ("+", "="):
+            self.speed = min(6, self.speed * 1.25)
+        elif k in ("-", "_"):
+            self.speed = max(0.1, self.speed / 1.25)
+        elif k == "c":
+            self.cycle = not self.cycle
+        elif k == "f":
+            self.show_fps = not self.show_fps
+        elif k == "h":
+            self.help = True
+        self.hud_t = 0.0
+
+    def feed(self, data):
+        buf = self.inbuf + data
+        self.inbuf = b""
+        i = 0
+        while i < len(buf):
+            ch = buf[i:i + 1]
+            if ch == b"\x1b":
+                m = MOUSE_RE.match(buf, i)
+                if m:
+                    b, x, y = int(m[1]), int(m[2]), int(m[3])
+                    px, py = ((x - 1) * 2 + 1) / self.res, ((y - 1) * 4 + 2) / self.res
+                    self.hud_t = 0.0
+                    sc = self.nxt if (self.nxt and self.trans > 0.5 * 1) else self.scene
+                    if b & 32:
+                        sc.mouse(px, py)
+                    elif m[4] == b"M" and b & 64 == 0 and b & 3 == 0:
+                        sc.click(px, py)
+                    i = m.end()
+                    continue
+                rest = buf[i:]
+                if len(rest) == 1:
+                    self.key("ESC")
+                    break
+                if rest[:3] in (b"\x1b[C", b"\x1b[D", b"\x1bOC", b"\x1bOD"):
+                    self.key("RIGHT" if rest[2:3] == b"C" else "LEFT")
+                    i += 3
+                    continue
+                if rest[:2] in (b"\x1b[", b"\x1bO") and len(rest) < 24 and not re.match(rb"\x1b[\[O][\x20-\x3f]*[\x40-\x7e]", rest):
+                    self.inbuf = rest
+                    break
+                m2 = re.match(rb"\x1b[\[O][\x20-\x3f]*[\x40-\x7e]", rest)
+                i += m2.end() if m2 else 1
+                continue
+            self.key(ch.decode("latin1"))
+            i += 1
+
+    # --- drawing
+    def overlay(self, g, f, b, dt):
+        rows, cols = g.shape
+
+        def text(y, x, s, col, a=1.0, dim_bg=0.0):
+            s = s[:max(0, cols - x)]
+            n = len(s)
+            if not n:
+                return
+            g[y, x:x + n] = np.frombuffer(s.encode("utf-32-le"), np.uint32)
+            bb = b[y, x:x + n]
+            f[y, x:x + n] = ((np.clip(mix(bb / 255.0, col, a), 0, 1) * 255).astype(np.uint8)) & 0xFC
+            b[y, x:x + n] = (bb * (1 - dim_bg)).astype(np.uint8) & 0xFC
+
+        if self.help:
+            self.help = False
+            return
+        if k in ("q", "ESC"):
+            self.running = False
+        elif k in ("RIGHT", "n"):
+            self.switch(1)
+        elif k in ("LEFT", "p"):
+            self.switch(-1)
+        elif k == " ":
+            self.paused = not self.paused
+        elif k in ("+", "="):
+            self.speed = min(6, self.speed * 1.25)
+        elif k in ("-", "_"):
+            self.speed = max(0.1, self.speed / 1.25)
+        elif k == "c":
+            self.cycle = not self.cycle
+        elif k == "f":
+            self.show_fps = not self.show_fps
+        elif k == "h":
+            self.help = True
+        self.hud_t = 0.0
+
+    def feed(self, data):
+        buf = self.inbuf + data
+        self.inbuf = b""
+        i = 0
+        while i < len(buf):
+            ch = buf[i:i + 1]
+            if ch == b"\x1b":
+                m = MOUSE_RE.match(buf, i)
+                if m:
+                    b, x, y = int(m[1]), int(m[2]), int(m[3])
+                    px, py = ((x - 1) * 2 + 1) / self.res, ((y - 1) * 4 + 2) / self.res
+                    self.hud_t = 0.0
+                    sc = self.nxt if (self.nxt and self.trans > 0.5 * 1) else self.scene
+                    if b & 32:
+                        sc.mouse(px, py)
+                    elif m[4] == b"M" and b & 64 == 0 and b & 3 == 0:
+                        sc.click(px, py)
+                    i = m.end()
+                    continue
+                rest = buf[i:]
+                if len(rest) == 1:
+                    self.key("ESC")
+                    break
+                if rest[:3] in (b"\x1b[C", b"\x1b[D", b"\x1bOC", b"\x1bOD"):
+                    self.key("RIGHT" if rest[2:3] == b"C" else "LEFT")
+                    i += 3
+                    continue
+                if rest[:2] in (b"\x1b[", b"\x1bO") and len(rest) < 24 and not re.match(rb"\x1b[\[O][\x20-\x3f]*[\x40-\x7e]", rest):
+                    self.inbuf = rest
+                    break
+                m2 = re.match(rb"\x1b[\[O][\x20-\x3f]*[\x40-\x7e]", rest)
+                i += m2.end() if m2 else 1
+                continue
+            self.key(ch.decode("latin1"))
+            i += 1
+
+    # --- drawing
+    def overlay(self, g, f, b, dt):
+        rows, cols = g.shape
+
+        def text(y, x, s, col, a=1.0, dim_bg=0.0):
+            s = s[:max(0, cols - x)]
+            for j, chr_ in enumerate(s):
+                g[y, x + j] = ord(chr_)
+                f[y, x + j] = (np.clip(mix(b[y, x + j] / 255.0, col, a), 0, 1) * 255).astype(np.uint8) & 0xFC
+                b[y, x + j] = (b[y, x + j] * (1 - dim_bg)).astype(np.uint8) & 0xFC
+
+        if self.help:
+            w, h = 26, len(HELP) + 2
+            y0, x0 = max(0, rows // 2 - h // 2), max(0, cols // 2 - w // 2)
+            for yy in range(h):
+                if y0 + yy < rows:
+                    text(y0 + yy, x0, " " * w, self.pal.fg, 0, 0.85)
+            for j, l in enumerate(HELP):
+                if y0 + 1 + j < rows:
+                    text(y0 + 1 + j, x0 + 2, l, self.pal.acc(0) if j == 0 else self.pal.fg, 0.95)
+        a = 1.0 - float(sstep(3.0, 3.8, self.hud_t))
+        if a > 0.02:
+            ai = SCENES.index(self.scene.name) + 1
+            s = " %s %d/%d   ←/→ scene  space pause  +/- speed  c cycle %s  f fps  h help  q quit " % (
+                self.scene.name, ai, len(SCENES), "on" if self.cycle else "off")
+            if self.paused:
+                s = " ⏸ paused " + s
+            text(rows - 1, 0, s.ljust(min(cols, len(s))), self.pal.fg, 0.8 * a, 0.7 * a)
+        if self.show_fps:
+            text(0, 0, " %4.1f fps  %2.0f%% cpu  %s " % (self.real_fps, 100 * self.cost * self.fps, "▮" * int(min(10, self.cost * self.fps * 20))),
+                 self.pal.acc(1), 0.9, 0.6)
+
+    def render_frame(self, cols, rows, dt):
+        sim = 0.0 if self.paused else dt * self.speed
+        if self.cv is None or (self.cv.cols, self.cv.rows, self.cv.res) != (cols, rows, self.res):
+            self.cv = Canvas(cols, rows, self.pal, self.res)
+            self.cv2 = Canvas(cols, rows, self.pal, self.res)
+            self.rend.pg = None
+        self.age += sim
+        self.scene.update(sim, self.age)
+        if self.cycle and not self.paused and self.nxt is None:
+            self.since_cycle += dt
+            if self.since_cycle > 45:
+                self.switch(1)
+                self.trans_len = 2.2
+        cv = self.cv
+        cv.clear()
+        self.scene.render(cv)
+        if self.nxt is not None:
+            self.trans += dt
+            self.nxt_age = getattr(self, "nxt_age", 0.0) + sim
+            self.nxt.update(sim, self.nxt_age)
+            self.cv2.clear()
+            self.nxt.render(self.cv2)
+            p = float(sstep(0, 1, self.trans / self.trans_len))
+            m = (cv.thr[::cv.res, ::cv.res][:cv.H, :cv.W] < p)[..., None]
+            cv.buf = np.where(m, self.cv2.buf, cv.buf)
+            cv.crisp = np.where(m[..., 0], self.cv2.crisp, cv.crisp)
+            if self.trans >= self.trans_len:
+                self.scene, self.nxt, self.age, self.nxt_age = self.nxt, None, self.nxt_age, 0.0
+        g, f, b = cv.quantise(0.1)
+        self.overlay(g, f, b, dt)
+        return g, f, b
+
+    def run(self):
+        out = os.write
+        self.tty_in = sys.stdin.isatty()
+        last = time.monotonic()
+        start = last
+        nxt = last
+        tfps = last
+        frames = 0
+        while self.running:
+            now = time.monotonic()
+            if self.args.seconds and now - start >= self.args.seconds:
+                break
+            if self.stats_path and now - start > 5 and self.stats_frames % 24 == 0:        # debugging aid for benchmarks
+                open(self.stats_path, "w").write("fps=%.1f res=%d cost_ms=%.1f scene=%s\n" % (self.fps, self.res, self.cost * 1000, self.scene.name))
+            dt = min(now - last, 0.1)
+            last = now
+            self.hud_t += dt
+            self.pal.step(dt, now)
+            if self.winch:
+                self.winch = False
+            try:
+                sz = os.get_terminal_size(1)
+            except OSError:
+                sz = os.terminal_size((80, 24))
+            cols, rows = max(20, sz.columns), max(8, sz.lines)
+            t0 = time.process_time()      # CPU time, not wall: a busy machine or slow pty must not look like our own load
+            g, f, b = self.render_frame(cols, rows, dt)
+            data = b"\x1b[?2026h" + self.rend.encode(g, f, b) + b"\x1b[?2026l"
+            self.write(data)
+            self.stats_frames += 1
+            self.stats_bytes += len(data)
+            work = time.process_time() - t0
+            self.cost = 0.9 * self.cost + 0.1 * work if self.stats_frames > 1 else work
+            frames += 1
+            if now - tfps >= 0.5:
+                self.real_fps = frames / (now - tfps)
+                tfps, frames = now, 0
+            # adaptive: stay near LOAD of one core - lower fps toward 15, then halve the internal resolution, rather than lag
+            budget = 1.0 / self.fps
+            if self.cost > budget * self.LOAD:
+                self.slow_for += budget
+                self.fast_for = 0.0
+                if self.slow_for > 1.0:
+                    self.slow_for = 0.0
+                    if self.fps > 15:
+                        self.fps = max(15.0, self.fps * 0.85)
+                    elif self.res == 1:
+                        self.res = 2
+                    else:
+                        self.fps = max(12.0, self.fps * 0.85)
+            else:
+                self.slow_for = max(0.0, self.slow_for - budget)
+                if self.cost < budget * self.LOAD * 0.55:
+                    self.fast_for += budget
+                    if self.fast_for > 8.0:
+                        self.fast_for = 0.0
+                        if self.fps < self.fps_target:
+                            self.fps = min(self.fps_target, self.fps * 1.15)
+                        elif self.res > 1:
+                            self.res = 1
+                else:
+                    self.fast_for = 0.0
+            nxt += 1.0 / self.fps
+            if nxt < time.monotonic() - 0.2:
+                nxt = time.monotonic()
+            while self.running:
+                rem = nxt - time.monotonic()
+                if rem <= 0:
+                    break
+                if self.tty_in:
+                    r, _, _ = select.select([0], [], [], rem)
+                    if r:
+                        d = os.read(0, 4096)
+                        if not d:
+                            self.running = False
+                        self.feed(d)
+                else:
+                    time.sleep(rem)
+
+    def write(self, data):
+        mv = memoryview(data)
+        while len(mv):
+            try:
+                n = os.write(1, mv)
+            except BlockingIOError:
+                select.select([], [1], [], 0.05)
+                continue
+            mv = mv[n:]
+
+
+def parse_time(s, scene):
+    if s.startswith("eclipse"):
+        if scene != "orrery":
+            raise SystemExit("--time eclipse only makes sense with --scene orrery")
+        return Orrery.T0 + float(s[7:] or 0)
+    return float(s)
+
+
+def snapshot(args):
+    scene = args.scene or "orrery"
+    cols, rows = (int(v) for v in args.size.lower().split("x"))
+    pal = Palette(args.mono, live=False, contrast=args.contrast)
+    sc = SCENE_CLS[scene](seed=7)
+    if scene == "eye" and args.gaze:
+        v = [float(x) for x in args.gaze.split(",")]
+        sc.fixed_gaze = v[:2]
+        if len(v) > 2:
+            sc.fixed_blink = v[2]
+    cv = Canvas(cols, rows, pal)
+    cv.clear()
+    sc._size = (cv.W, cv.H)
+    sc.setup(cv)
+    T = parse_time(args.time, scene)
+    t, step = 0.0, 0.05
+    while t < T - 1e-9:
+        d = min(step, T - t)
+        t += d
+        sc.update(d, t)
+    cv.clear()
+    sc.render(cv)
+    g, f, b = cv.quantise(0.1)
+    with open(args.snapshot, "w", encoding="utf-8") as fh:
+        fh.write(frame_to_ansi(g, f, b))
+
+
+def selftest():
+    """Encoder round-trip through a tiny terminal emulator + eclipse alignment check."""
+    rng = np.random.default_rng(0)
+    rows, cols = 6, 30
+    ren = Renderer()
+    screen = {}
+    for frame in range(3):
+        g = np.where(rng.random((rows, cols)) < .3, 32, 0x2800 + rng.integers(1, 255, (rows, cols))).astype(np.uint32)
+        f = (rng.integers(0, 64, (rows, cols, 3)) * 4).astype(np.uint8)
+        b = (rng.integers(0, 32, (rows, cols, 3)) * 4).astype(np.uint8)
+        if frame == 2:
+            g[:, :10], f[:, :10], b[:, :10] = pg[:, :10], pf[:, :10], pb[:, :10]   # unchanged region
+        s = ren.encode(g, f, b).decode()
+        pg, pf, pb = g, f, b
+        r = c = 0
+        fg = bg = None
+        for m in re.finditer(r"\x1b\[(\d+);(\d+)H|\x1b\[(38|48);2;(\d+);(\d+);(\d+)m|\x1b\[[0-9;]*[mJ]|(.)", s, re.S):
+            if m[1]:
+                r, c = int(m[1]) - 1, int(m[2]) - 1
+            elif m[3]:
+                col = (int(m[4]), int(m[5]), int(m[6]))
+                fg, bg = (col, bg) if m[3] == "38" else (fg, col)
+            elif m[7]:
+                screen[(r, c)] = (m[7], fg, bg)
+                c += 1
+        for y in range(rows):
+            for x in range(cols):
+                ch, sf, sb = screen[(y, x)]
+                assert ord(ch) == g[y, x], (frame, y, x)
+                assert tuple(sb) == tuple(int(v) for v in b[y, x]), (frame, y, x, "bg")
+                if g[y, x] != 32:
+                    assert tuple(sf) == tuple(int(v) for v in f[y, x]), (frame, y, x, "fg")
+    o = Orrery()
+    o.cx, o.cy, o.rs = 100.0, 50.0, 10.0
+    mx, my, mr = o.moon_pos(Orrery.T0)
+    assert overlap_area(math.hypot(mx - o.cx, my - o.cy), o.rs, mr) >= 0.99 * math.pi * o.rs ** 2
+    mx, my, mr = o.moon_pos(Orrery.T0 + 6)
+    assert overlap_area(math.hypot(mx - o.cx, my - o.cy), o.rs, mr) == 0
+    print("selftest ok")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="eclipse", description="a pocket universe for your terminal")
+    ap.add_argument("scene_pos", nargs="?", choices=SCENES, metavar="SCENE")
+    ap.add_argument("--scene", choices=SCENES)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--fps", type=float, default=24)
+    ap.add_argument("--no-cycle", action="store_true")
+    ap.add_argument("--seconds", type=float)
+    ap.add_argument("--speed", type=float, default=1.0)
+    ap.add_argument("--mono", action="store_true")
+    ap.add_argument("--contrast", type=float, default=1.0, help="brightness/saturation lift of the palette (default 1.0)")
+    ap.add_argument("--snapshot", metavar="FILE")
+    ap.add_argument("--time", default="0")
+    ap.add_argument("--size", default="120x36")
+    ap.add_argument("--gaze")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--version", action="version", version="eclipse " + VERSION)
+    args = ap.parse_args()
+    args.scene = args.scene or args.scene_pos
+    if args.list:
+        print("\n".join(SCENES))
+        return
+    if args.selftest:
+        return selftest()
+    if args.snapshot:
+        return snapshot(args)
+    if not sys.stdout.isatty():
+        print("eclipse: stdout is not a terminal - run it in a terminal (or use --snapshot FILE).", file=sys.stderr)
+        sys.exit(1)
+    app = App(args)
+    done = []
+
+    def restore(*_):
+        if done:
+            return
+        done.append(1)
+        try:
+            os.write(1, LEAVE.encode())
+        except OSError:
+            pass
+        if old is not None:
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, old)
+            except Exception:
+                pass
+
+    old = None
+    if sys.stdin.isatty():
+        import termios, tty
+        old = termios.tcgetattr(0)
+        tty.setcbreak(0)
+    atexit.register(restore)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGWINCH, lambda *_: setattr(app, "winch", True))
+    os.write(1, ENTER.encode())
+    try:
+        app.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore()
+
+
+if __name__ == "__main__":
+    main()

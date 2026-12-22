@@ -1,0 +1,140 @@
+#!/bin/sh
+# penumbra-lock — lock screen for penumbra (Super+L).
+#
+# hyprlock in the current pywal16 palette, with the wallpaper behind it.
+# Unlock with your password OR your fingerprint: the sensor's white light
+# turns on while it is waiting for a finger, and the text under the clock
+# says when to touch it. Fingerprint needs python-validity + open-fprintd
+# (run ~/penumbra/fingerprint/setup.sh once); without them only the password
+# works.
+#
+# The config is regenerated on each lock, so it always follows the theme.
+
+pgrep -x hyprlock >/dev/null && exit 0
+
+if ! command -v hyprlock >/dev/null 2>&1; then
+	command -v notify-send >/dev/null &&
+		notify-send "penumbra-lock" "hyprlock is not installed — run ~/penumbra/fingerprint/setup.sh"
+	exit 1
+fi
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.cache/wal/colors.sh" ] && . "$HOME/.cache/wal/colors.sh"
+h() { printf %s "$1" | tr -d '#'; }
+bg=$(h "${background:-#241b12}")
+fg=$(h "${foreground:-#c8c6c3}")
+ac=$(h "${color4:-#baa688}")
+dim=$(h "${color8:-#746a5f}")
+red=$(h "${color1:-#aa926e}")
+wp="${wallpaper:-}"
+[ -f "$wp" ] || wp=""
+
+conf="${XDG_RUNTIME_DIR:-/tmp}/penumbra-hyprlock.conf"
+umask 077
+cat >"$conf" <<EOF
+general {
+    hide_cursor = false
+    ignore_empty_input = true
+}
+
+auth {
+    pam:enabled = true
+    fingerprint:enabled = true
+    fingerprint:ready_message = touch the sensor to unlock
+    fingerprint:present_message = reading fingerprint...
+    fingerprint:retry_delay = 250
+}
+
+background {
+    monitor =
+    path = $wp
+    color = rgb($bg)
+    blur_passes = 2
+    blur_size = 6
+    brightness = 0.6
+}
+
+# clock
+label {
+    monitor =
+    text = cmd[update:1000] date +%H:%M
+    color = rgb($fg)
+    font_size = 96
+    font_family = monospace
+    position = 0, 160
+    halign = center
+    valign = center
+}
+
+# date
+label {
+    monitor =
+    text = cmd[update:60000] date '+%A, %d %B'
+    color = rgb($ac)
+    font_size = 18
+    font_family = monospace
+    position = 0, 70
+    halign = center
+    valign = center
+}
+
+# password
+input-field {
+    monitor =
+    size = 320, 52
+    outline_thickness = 2
+    rounding = 0
+    dots_size = 0.25
+    dots_spacing = 0.4
+    outer_color = rgb($ac)
+    inner_color = rgb($bg)
+    font_color = rgb($fg)
+    check_color = rgb($fg)
+    fail_color = rgb($red)
+    capslock_color = rgb($red)
+    font_family = monospace
+    placeholder_text = <span foreground="#$dim">password</span>
+    fail_text = \$PAMFAIL
+    fade_on_empty = false
+    position = 0, -20
+    halign = center
+    valign = center
+}
+
+# fingerprint status: "touch the sensor to unlock", "reading...", failures
+label {
+    monitor =
+    text = \$FPRINTPROMPT
+    color = rgb($fg)
+    font_size = 14
+    font_family = monospace
+    position = 0, -90
+    halign = center
+    valign = center
+}
+
+label {
+    monitor =
+    text = \$FPRINTFAIL
+    color = rgb($red)
+    font_size = 12
+    font_family = monospace
+    position = 0, -120
+    halign = center
+    valign = center
+}
+
+# bottom: same signature as the bar
+label {
+    monitor =
+    text = penumbra
+    color = rgb($dim)
+    font_size = 12
+    font_family = monospace
+    position = 0, 24
+    halign = center
+    valign = bottom
+}
+EOF
+
+exec hyprlock -c "$conf" "$@"

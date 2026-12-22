@@ -1,0 +1,105 @@
+#!/bin/sh
+# penumbra-session — start penumbra with the newest pywal16 palette.
+#
+# On every start it:
+#   1. copies the generated palette (~/.cache/wal/penumbra-colors.h) into the
+#      penumbra source tree, but only when it actually changed
+#   2. rebuilds penumbra if needed (a no-op when already up to date); if the
+#      build fails it still starts the existing binary
+#   3. applies the palette to GTK before clients start
+#   4. starts penumbra with penumbra-autostart, which merges X resources into
+#      XWayland so st/xterm pick up the colors too
+#
+# Use this instead of calling the penumbra binary directly.
+set -eu
+
+# Started by a display manager (no terminal): keep a log of this start and
+# the previous one in ~/.local/state/penumbra/, since nothing else shows it.
+if [ ! -t 2 ]; then
+	logdir="${XDG_STATE_HOME:-$HOME/.local/state}/penumbra"
+	mkdir -p "$logdir"
+	[ -f "$logdir/session.log" ] && mv -f "$logdir/session.log" "$logdir/session.log.old"
+	exec >"$logdir/session.log" 2>&1
+	echo "penumbra-session: started $(date) by pid $PPID"
+	env | sort | grep -E '^(PATH|HOME|SHELL|XDG_|WAYLAND|DISPLAY|DBUS)'
+	set -x
+fi
+
+# Your own scripts (penumbra-launch, penumbra-osk, wal-system, ...) live in
+# ~/.local/bin. fish adds it to PATH, but a login manager starts this without
+# fish, and then the bar's apps/kbd buttons can't find what they run.
+for d in "$HOME/bin" "$HOME/.local/bin"; do
+	case ":$PATH:" in
+	*":$d:"*) ;;
+	*) [ -d "$d" ] && PATH="$d:$PATH" ;;
+	esac
+done
+export PATH
+
+# Refuse to start a nested compositor. Running this from a terminal inside an
+# existing penumbra session creates a second, invisible compositor that inherits
+# the first one's DRM/Wayland file descriptors and breaks the next restart.
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+	echo "penumbra-session: already inside a Wayland session ($WAYLAND_DISPLAY)." >&2
+	echo "Quit penumbra first (Super+Shift+Q), then run penumbra-session from the tty." >&2
+	exit 1
+fi
+
+if [ -z "${PENUMBRADIR:-}" ]; then
+	for d in "$HOME/penumbra" "$HOME/penumbra-compositor" "$HOME/src/penumbra"; do
+		[ -f "$d/config.mk" ] && PENUMBRADIR="$d" && break
+	done
+fi
+PENUMBRADIR="${PENUMBRADIR:-$HOME/penumbra}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wal"
+SRC="$CACHE/penumbra-colors.h"
+DEST="$PENUMBRADIR/wal_colors.h"
+BIN="$PENUMBRADIR/penumbra"
+
+# 1. sync the palette into the source tree
+if [ -f "$SRC" ] && ! cmp -s "$SRC" "$DEST" 2>/dev/null; then
+	cp "$SRC" "$DEST"
+	echo "penumbra-session: new palette picked up"
+fi
+
+# 2. rebuild if needed; never block login on a broken build
+if [ -w "$PENUMBRADIR" ] && { [ ! -e "$PENUMBRADIR/penumbra.o" ] || [ -w "$PENUMBRADIR/penumbra.o" ]; }; then
+	if ! make -C "$PENUMBRADIR" >/dev/null 2>&1; then
+		echo "penumbra-session: WARNING: build failed, starting the existing binary" >&2
+	fi
+fi
+
+[ -x "$BIN" ] || BIN=$(command -v penumbra || true)
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+	echo "penumbra-session: no penumbra binary found" >&2
+	exit 1
+fi
+
+# 3. GTK colors before GUI clients start
+[ -x "$HOME/.local/bin/wal-gtk" ] && "$HOME/.local/bin/wal-gtk" || true
+
+# Qt6 apps: use the GTK platform theme so they follow the same palette
+if [ -e /usr/lib/qt6/plugins/platformthemes/libqgtk3.so ]; then
+	export QT_QPA_PLATFORMTHEME=gtk3
+fi
+
+# 4. start penumbra; penumbra-autostart handles XWayland resources.
+# Not exec'd: if a fresh build dies right away (broken renderer, ...) the
+# last known-good binary, penumbra.safe, is started instead so login still works.
+start=$(date +%s)
+rc=0
+if [ -x "$HOME/.local/bin/penumbra-autostart" ]; then
+	"$BIN" -s "$HOME/.local/bin/penumbra-autostart" "$@" || rc=$?
+else
+	"$BIN" "$@" || rc=$?
+fi
+if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - start )) -le 5 ] && [ -x "$PENUMBRADIR/penumbra.safe" ]; then
+	echo "penumbra-session: penumbra exited with $rc within 5 s, starting penumbra.safe instead" >&2
+	rc=0
+	if [ -x "$HOME/.local/bin/penumbra-autostart" ]; then
+		"$PENUMBRADIR/penumbra.safe" -s "$HOME/.local/bin/penumbra-autostart" "$@" || rc=$?
+	else
+		"$PENUMBRADIR/penumbra.safe" "$@" || rc=$?
+	fi
+fi
+exit "$rc"

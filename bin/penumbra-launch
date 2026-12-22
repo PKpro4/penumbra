@@ -1,0 +1,22 @@
+#!/bin/sh
+# penumbra-launch — app launcher for the bar's "apps" button: fuzzel in the
+# pywal palette, with rows big enough to tap. In tablet mode penumbra shows the
+# on-screen keyboard while it is open, so you can also type to search.
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.cache/wal/colors.sh" ] && . "$HOME/.cache/wal/colors.sh"
+bg=$(printf %s "${background:-#241b12}" | tr -d '#')
+fg=$(printf %s "${foreground:-#c8c6c3}" | tr -d '#')
+ac=$(printf %s "${color4:-#baa688}" | tr -d '#')
+dim=$(printf %s "${color8:-#746a5f}" | tr -d '#')
+
+exec fuzzel \
+	--font "monospace:size=14" --line-height 34 --lines 10 --width 36 \
+	--border-width 2 --border-radius 0 \
+	--background-color "${bg}ff" --text-color "${fg}ff" \
+	--prompt-color "${ac}ff" --input-color "${fg}ff" \
+	--placeholder-color "${dim}ff" --match-color "${ac}ff" \
+	--selection-color "${fg}ff" --selection-text-color "${bg}ff" \
+	--selection-match-color "${bg}ff" --counter-color "${dim}ff" \
+	--border-color "${ac}ff" \
+	"$@"

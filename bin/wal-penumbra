@@ -1,0 +1,82 @@
+#!/bin/sh
+# wal-penumbra — apply a pywal16 colorscheme to penumbra and the whole desktop.
+#
+#   wal-penumbra <image>   generate the palette from <image>, recolor, set wallpaper
+#   wal-penumbra           regenerate the dark palette from the current wallpaper
+#
+# The palette is generated in pywal16's dark mode by default. Set WAL_LIGHT=1
+# to generate the light variant instead.
+#
+# What it does:
+#   1. runs wal (colors only, -n: it does NOT touch the wallpaper)
+#   2. copies the generated C header into the penumbra source tree and updates
+#      wallpaper_path in config/config_appearance.h
+#   3. rebuilds penumbra so the new border/background/bar colors are compiled in
+#   4. applies the palette to GTK, the portal, btop, X resources, dunst, …
+#
+# penumbra itself is only restarted by you (restarting a compositor from a
+# script would kill your session). Reopen terminal windows for new st/foot
+# colors.
+set -eu
+
+# where the compositor source lives: $PENUMBRADIR wins, otherwise search
+if [ -z "${PENUMBRADIR:-}" ]; then
+	for d in "$HOME/penumbra" "$HOME/penumbra-compositor" "$HOME/src/penumbra"; do
+		[ -f "$d/config.mk" ] && PENUMBRADIR="$d" && break
+	done
+fi
+PENUMBRADIR="${PENUMBRADIR:-$HOME/penumbra}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wal"
+WALHDR="$CACHE/penumbra-colors.h"
+DEST="$PENUMBRADIR/wal_colors.h"
+selfdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+img="${1:-}"
+light=""
+if [ "${WAL_LIGHT:-0}" = "1" ]; then
+	light="-l"
+fi
+
+if [ -n "$img" ]; then
+	wal $light -i "$img" -n
+else
+	# regenerate from the current wallpaper so a previous dark run cannot
+	# leak through `wal -R`
+	wp=$(sed -n 's/^[[:space:]]*"wallpaper": "\(.*\)",*$/\1/p' "$CACHE/colors.json" 2>/dev/null | head -n1)
+	if [ -n "$wp" ] && [ -f "$wp" ]; then
+		wal $light -i "$wp" -n
+	else
+		wal -R
+	fi
+fi
+
+if [ ! -f "$WALHDR" ]; then
+	echo "wal-penumbra: $WALHDR not found; run 'wal-penumbra <image>' first" >&2
+	exit 1
+fi
+
+cp "$WALHDR" "$DEST"
+
+# keep penumbra's own wallpaper in sync with the palette
+if [ -n "$img" ] && [ -f "$PENUMBRADIR/config/config_appearance.h" ]; then
+	sed -i "s|^static const char \*wallpaper_path = .*|static const char *wallpaper_path = \"$img\";  /* path to the image file; \"\" = no wallpaper */|" \
+		"$PENUMBRADIR/config/config_appearance.h"
+fi
+
+# rebuild; the build tree may be root-owned from `sudo make install`
+if [ -w "$PENUMBRADIR" ] && { [ ! -e "$PENUMBRADIR/penumbra.o" ] || [ -w "$PENUMBRADIR/penumbra.o" ]; }; then
+	if ! make -C "$PENUMBRADIR" >/dev/null 2>&1; then
+		echo "wal-penumbra: penumbra rebuild failed:" >&2
+		make -C "$PENUMBRADIR" >&2
+		exit 1
+	fi
+	echo "wal-penumbra: penumbra rebuilt with the new palette"
+else
+	echo "wal-penumbra: build tree is not writable by $(id -un); rebuild with:" >&2
+	echo "  sudo make -C \"$PENUMBRADIR\" && sudo make -C \"$PENUMBRADIR\" install" >&2
+fi
+
+# apply the palette to the rest of the desktop
+[ -x "$selfdir/wal-system" ] && "$selfdir/wal-system" || true
+
+echo "wal-penumbra: done. Restart penumbra to see the new border, bar and wallpaper."

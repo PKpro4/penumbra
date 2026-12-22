@@ -1,0 +1,1770 @@
+#!/usr/bin/env python3
+"""penumbra-settings — settings app for penumbra (also started as penumbra-theme).
+
+Tabs:
+  Theme    wallpaper + color scheme (below)
+  Bar      position, font, size, modules, tags, clock, buttons
+  Windows  opacity, focus, tiling gaps, how the wallpaper moves
+  Motion   animations on/off and their speed
+  Keys     the keyboard shortcuts (read from ~/penumbra/config/config_keys.h)
+  Fetch    the picture and layout of fastfetch (~/.config/fastfetch/config.jsonc)
+
+Bar/Windows/Motion write ~/.config/penumbra/settings, which penumbra watches:
+every change shows up at once (src/settings.h in the penumbra tree). A key
+that isn't in the file uses penumbra's compiled-in value; "Reset" deletes it.
+
+Theme tab: pick a wallpaper, get a pywal16 palette generated from it, tweak any color,
+and apply. Applying is live:
+
+  * penumbra picks up ~/.config/penumbra/theme at once (wallpaper, bar, canvas)
+  * pywal exports the palette to everything else (terminals, GTK, dunst, ...)
+    through `wal --theme`, then wal-system recolors GTK/btop/portal
+  * the on-screen keyboard restarts in the new colors
+
+Themes can be saved and loaded again (~/.config/penumbra/themes/*.json, the
+same JSON format pywal uses, so `wal --theme <file>` works with them too).
+"""
+
+import copy
+import ctypes.util
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+PENUMBRA_THEME = os.path.join(CONFIG, "penumbra", "theme")
+THEMES_DIR = os.path.join(CONFIG, "penumbra", "themes")
+SETTINGS = os.path.join(CONFIG, "penumbra", "theme-app.json")
+APP_CACHE = os.path.join(CACHE, "penumbra-theme")
+THUMBS = os.path.join(APP_CACHE, "thumbs")
+WAL_CACHE = os.path.join(CACHE, "wal")
+PENUMBRA_SRC = os.environ.get("PENUMBRADIR") or os.path.join(HOME, "penumbra")
+GREETER_DATA = "/var/lib/penumbra-greeter"  # login screen (greeter/install.sh); synced when writable
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+# what penumbra calls each color, and which pywal color it is (same mapping as
+# ~/.config/wal/templates/penumbra-colors.h)
+SEMANTIC = [
+    ("background", "Background", ("special", "background")),
+    ("foreground", "Text", ("special", "foreground")),
+    ("accent", "Accent", ("colors", "color4")),
+    ("accent2", "Accent 2", ("colors", "color2")),
+    ("urgent", "Urgent", ("colors", "color1")),
+    ("dim", "Dim", ("colors", "color8")),
+]
+
+DEFAULT_COLORS = {"background": "#101010", "foreground": "#d0d0d0", "cursor": "#d0d0d0"}
+DEFAULT_COLORS.update({"color%d" % i: "#%02x%02x%02x" % ((0x20 + i * 14,) * 3) for i in range(16)})
+
+ROMAN = ["I", "II", "III", "IV"]
+
+
+def load_settings():
+    try:
+        with open(SETTINGS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(s):
+    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+    with open(SETTINGS, "w") as f:
+        json.dump(s, f, indent=2)
+
+
+def hex_to_rgba(h):
+    c = Gdk.RGBA()
+    c.parse(h)
+    return c
+
+
+def rgba_to_hex(c):
+    return "#{:02x}{:02x}{:02x}".format(
+        round(c.red * 255), round(c.green * 255), round(c.blue * 255))
+
+
+def hex_to_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def get_palette(img, light, backend, sat):
+    """Generates a pywal palette dict for img (runs in a worker thread)."""
+    import pywal.colors
+    kw = {"light": light, "backend": backend}
+    if sat:
+        kw["sat"] = str(sat)
+    pal = pywal.colors.get(img, **kw)
+    return copy.deepcopy(pal)
+
+
+def num(v, default=0.0, cast=float):
+    """cast(v), or default when v isn't a number."""
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return default
+
+
+_backends = None
+
+
+def wal_backends():
+    """Backend names from `wal --backend`; cached after the first call."""
+    global _backends
+    if _backends is None:
+        _backends = _wal_backends()
+    return _backends
+
+
+def _wal_backends():
+    try:
+        out = subprocess.run(["wal", "--backend"], capture_output=True,
+                             text=True, timeout=10).stdout
+        names = [l.strip(" -\t") for l in out.splitlines() if l.strip().startswith("-")]
+        return [n for n in names if n] or ["wal"]
+    except (OSError, subprocess.SubprocessError):
+        return ["wal"]
+
+
+def unique_path(d, name):
+    """d/name, or d/stem-1.ext, d/stem-2.ext … if that exists already."""
+    stem, ext = os.path.splitext(name)
+    p, i = os.path.join(d, name), 0
+    while os.path.lexists(p):
+        i += 1
+        p = os.path.join(d, "%s-%d%s" % (stem, i, ext))
+    return p
+
+
+def _clean_old_thumbs():
+    """One-time: drops thumbnails named the old way (per-process hash(), never
+    reused) once they are 30 days old. Only touches THUMBS."""
+    import time
+    old = re.compile(r"^\d+-\d+-\d+\.png$")
+    try:
+        for n in os.listdir(THUMBS):
+            fp = os.path.join(THUMBS, n)
+            if (old.match(n) and os.path.isfile(fp) and not os.path.islink(fp)
+                    and time.time() - os.path.getmtime(fp) > 30 * 86400):
+                os.remove(fp)
+    except OSError:
+        pass
+
+
+_thumbs_cleaned = False
+
+
+def thumbnail(path, size=320):
+    """Cached square-ish thumbnail texture for path, or None."""
+    global _thumbs_cleaned
+    os.makedirs(THUMBS, exist_ok=True)
+    if not _thumbs_cleaned:
+        _thumbs_cleaned = True
+        _clean_old_thumbs()
+    st = os.stat(path)
+    key = "t{}-{}-{}.png".format(hashlib.sha1(path.encode("utf-8", "surrogateescape")).hexdigest(),
+                                 int(st.st_mtime), size)
+    tp = os.path.join(THUMBS, key)
+    try:
+        if not os.path.exists(tp):
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+            pb.savev(tp, "png", [], [])
+        return Gdk.Texture.new_from_filename(tp)
+    except GLib.Error:
+        return None
+
+
+class PreviewBar(Gtk.DrawingArea):
+    """A small mock of penumbra's bar in the current palette."""
+
+    def __init__(self):
+        super().__init__()
+        self.colors = {}
+        self.set_content_height(30)
+        self.set_hexpand(True)
+        self.set_draw_func(self.draw)
+
+    def set_colors(self, colors):
+        self.colors = colors
+        self.queue_draw()
+
+    def draw(self, area, cr, w, h):
+        if not self.colors:
+            return
+        bg = hex_to_rgb(self.colors["background"])
+        fg = hex_to_rgb(self.colors["foreground"])
+        dim = hex_to_rgb(self.colors["dim"])
+        cr.set_source_rgb(*bg)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        cr.select_font_face("monospace")
+        cr.set_font_size(13)
+        x = 8
+        for i, t in enumerate(ROMAN):
+            ext = cr.text_extents(t)
+            tw = ext.x_advance + 16
+            if i == 0:
+                cr.set_source_rgb(*fg)
+                cr.rectangle(x, 0, tw, h)
+                cr.fill()
+                cr.set_source_rgb(*bg)
+            else:
+                cr.set_source_rgb(*fg)
+            cr.move_to(x + 8, h / 2 + 5)
+            cr.show_text(t)
+            x += tw
+        cr.set_source_rgb(*fg)
+        cr.move_to(x + 12, h / 2 + 5)
+        cr.show_text("><>  [x0 y0]   penumbra-theme")
+        right = "vol 45%"
+        rx = w - 200
+        cr.move_to(rx, h / 2 + 5)
+        cr.show_text(right)
+        sx = rx + cr.text_extents(right).x_advance + 8
+        cr.set_source_rgb(*dim)
+        cr.rectangle(sx, h / 2 - 2, 60, 4)
+        cr.fill()
+        cr.set_source_rgb(*fg)
+        cr.rectangle(sx, h / 2 - 2, 27, 4)
+        cr.fill()
+        cr.rectangle(sx + 25, h / 2 - 6, 4, 12)
+        cr.fill()
+        cr.move_to(w - 52, h / 2 + 5)
+        cr.show_text("14:54")
+
+
+class ThemeWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="penumbra settings")
+        self.set_default_size(1180, 780)
+        self.settings = load_settings()
+        self.folders = self.settings.get("folders") or [os.path.join(HOME, "Wallpapers")]
+        self.selected = None  # wallpaper path
+        self.palette = None  # pywal dict for the current selection
+        self.gen_token = 0
+        self.busy = False
+
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        self.toasts.set_child(tv)
+        self.set_content(self.toasts)
+
+        # --- header ---
+        header = Adw.HeaderBar()
+        self.pages = Adw.ViewStack()
+        header.set_title_widget(Adw.ViewSwitcher(stack=self.pages,
+                                                 policy=Adw.ViewSwitcherPolicy.WIDE))
+        self.apply_btn = Gtk.Button(label="Apply")
+        self.apply_btn.add_css_class("suggested-action")
+        self.apply_btn.connect("clicked", self.on_apply)
+        header.pack_end(self.apply_btn)
+        self.spinner = Gtk.Spinner()
+        header.pack_end(self.spinner)
+        add_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add images or a folder")
+        add_btn.connect("clicked", self.on_add)
+        header.pack_start(add_btn)
+        menu = Gio.Menu()
+        menu.append("Save theme…", "win.save")
+        menu.append("Open themes folder", "win.openthemes")
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
+        header.pack_start(menu_btn)
+        # these only make sense on the Theme tab
+        self.theme_only = [self.apply_btn, self.spinner, add_btn, menu_btn]
+        self._action("save", self.on_save)
+        self._action("openthemes", lambda *a: Gio.AppInfo.launch_default_for_uri(
+            GLib.filename_to_uri(self._ensure_dir(THEMES_DIR)), None))
+        tv.add_top_bar(header)
+        self.banner = Adw.Banner(title="penumbra is running an older build, so Bar/Windows/Motion "
+                                       "changes are saved but show up after restarting penumbra")
+        tv.add_top_bar(self.banner)
+        tv.set_content(self.pages)
+
+        # --- Theme tab: wallpapers | preview + controls ---
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(560)
+        self.pages.add_titled_with_icon(paned, "theme", "Theme", "applications-graphics-symbolic")
+
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack = Adw.ViewStack()
+        switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        switcher.set_margin_top(6)
+        switcher.set_margin_bottom(6)
+        left.append(switcher)
+        left.append(self.stack)
+        self.stack.set_vexpand(True)
+
+        self.flow = Gtk.FlowBox(valign=Gtk.Align.START, homogeneous=True,
+                                selection_mode=Gtk.SelectionMode.SINGLE,
+                                min_children_per_line=2, max_children_per_line=6,
+                                row_spacing=10, column_spacing=10)
+        for m in ("start", "end", "top", "bottom"):
+            getattr(self.flow, "set_margin_" + m)(12)
+        self.flow.connect("child-activated", self.on_wall_activated)
+        sw = Gtk.ScrolledWindow(child=self.flow, vexpand=True)
+        self.stack.add_titled_with_icon(sw, "walls", "Wallpapers", "image-x-generic-symbolic")
+
+        self.themes_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.themes_list.add_css_class("boxed-list")
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for m in ("start", "end", "top", "bottom"):
+            getattr(tbox, "set_margin_" + m)(12)
+        tbox.append(self.themes_list)
+        self.stack.add_titled_with_icon(Gtk.ScrolledWindow(child=tbox, vexpand=True),
+                                        "themes", "Saved", "starred-symbolic")
+        paned.set_start_child(left)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for m in ("start", "end", "top", "bottom"):
+            getattr(right, "set_margin_" + m)(16)
+
+        frame = Gtk.Overlay()
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        self.picture.set_size_request(-1, 300)
+        self.picture.set_vexpand(True)
+        frame.set_child(self.picture)
+        self.bar = PreviewBar()
+        self.bar.set_valign(Gtk.Align.END)
+        frame.add_overlay(self.bar)
+        clip = Gtk.Frame(child=frame)
+        clip.add_css_class("card")
+        clip.set_overflow(Gtk.Overflow.HIDDEN)
+        right.append(clip)
+
+        # 16-color strip
+        self.strip = Gtk.Box(spacing=2, homogeneous=True)
+        self.strip.set_size_request(-1, 22)
+        right.append(self.strip)
+
+        # editable semantic colors
+        prefs = Adw.PreferencesGroup(title="Colors",
+                                     description="Generated from the wallpaper; click to change one")
+        self.color_btns = {}
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3,
+                           min_children_per_line=2, homogeneous=True, column_spacing=8, row_spacing=8)
+        for key, label, _ in SEMANTIC:
+            b = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False))
+            b.connect("notify::rgba", self.on_color_edited, key)
+            box = Gtk.Box(spacing=8)
+            box.append(b)
+            box.append(Gtk.Label(label=label, xalign=0))
+            grid.append(box)
+            self.color_btns[key] = b
+        prefs.add(grid)
+        right.append(prefs)
+
+        opts = Adw.PreferencesGroup(title="Generation")
+        self.light_row = Adw.SwitchRow(title="Light scheme")
+        self.light_row.set_active(self.settings.get("light", False))
+        self.light_row.connect("notify::active", lambda *a: self.regenerate())
+        opts.add(self.light_row)
+        b = self.settings.get("backend", "wal")
+        # `wal --backend` is slow: start with the saved backend, fill the list from a thread
+        self.backends = [b if isinstance(b, str) and b else "wal"]
+        self.backend_row = Adw.ComboRow(title="Backend", model=Gtk.StringList.new(self.backends))
+        self._backend_hid = self.backend_row.connect("notify::selected", lambda *a: self.regenerate())
+        opts.add(self.backend_row)
+
+        def fill_backends(names):
+            names = list(names)
+            if self.backends[0] not in names:
+                names.insert(0, self.backends[0])
+            self.backend_row.handler_block(self._backend_hid)
+            self.backends = names
+            self.backend_row.set_model(Gtk.StringList.new(names))
+            self.backend_row.set_selected(names.index(b) if b in names else 0)
+            self.backend_row.handler_unblock(self._backend_hid)
+        threading.Thread(target=lambda: GLib.idle_add(fill_backends, wal_backends()),
+                         daemon=True).start()
+        self.sat_row = Adw.SpinRow.new_with_range(-1.0, 1.0, 0.05)
+        self.sat_row.set_title("Saturation")
+        self.sat_row.set_subtitle("0 = as generated")
+        self.sat_row.set_digits(2)
+        self.sat_row.set_value(self.settings.get("sat", 0.0))
+        self.sat_row.connect("notify::value", lambda *a: self.regenerate())
+        opts.add(self.sat_row)
+        self.keep_row = Adw.SwitchRow(title="Keep current colors",
+                                      subtitle="Only change the wallpaper")
+        opts.add(self.keep_row)
+        right.append(opts)
+
+        scroller = Gtk.ScrolledWindow(child=right, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        paned.set_end_child(scroller)
+
+        self._updating_buttons = False
+        self.load_current()
+        self.populate_walls()
+        self.populate_themes()
+
+        # --- the other tabs ---
+        self.store = SettingsStore(self.toast)
+        self.banner.set_revealed(not self.store.live)
+        for name, title, icon, build in SETTING_PAGES:
+            self.pages.add_titled_with_icon(build(self.store), name, title, icon)
+        self.pages.connect("notify::visible-child-name", self._on_page)
+        self._on_page()
+        self.connect("close-request", self._flush_pending)
+
+    def _flush_pending(self, *_):
+        # a change made <250 ms before closing would otherwise never be written
+        self.store.flush()
+        fs = getattr(self.store, "fetch", None)
+        if fs:
+            fs.flush()
+        return False
+
+    def _on_page(self, *_):
+        on_theme = self.pages.get_visible_child_name() == "theme"
+        for w in self.theme_only:
+            w.set_visible(on_theme)
+
+    # --- helpers ---
+    def _action(self, name, cb):
+        a = Gio.SimpleAction.new(name, None)
+        a.connect("activate", cb)
+        self.add_action(a)
+
+    @staticmethod
+    def _ensure_dir(d):
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast(title=msg, timeout=3))
+
+    def set_busy(self, on):
+        self.busy = on
+        self.spinner.set_spinning(on)
+        self.apply_btn.set_sensitive(not on)
+
+    def semantic(self):
+        """{key: '#rrggbb'} from the current palette."""
+        out = {}
+        for key, _, (sect, name) in SEMANTIC:
+            out[key] = self.palette[sect][name]
+        return out
+
+    # --- loading ---
+    def load_current(self):
+        try:
+            with open(os.path.join(WAL_CACHE, "colors.json")) as f:
+                pal = json.load(f)
+            if not isinstance(pal, dict):
+                raise ValueError("colors.json is not an object")
+            # missing keys fall back to the default grey palette
+            for sect, keys in (("special", ["background", "foreground", "cursor"]),
+                               ("colors", ["color%d" % i for i in range(16)])):
+                if not isinstance(pal.get(sect), dict):
+                    pal[sect] = {}
+                for k in keys:
+                    v = pal[sect].get(k)
+                    if not (isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v)):
+                        pal[sect][k] = DEFAULT_COLORS[k]
+            self.palette = pal
+            self.selected = pal.get("wallpaper")
+            self.show_palette()
+            if self.selected and os.path.exists(self.selected):
+                self.picture.set_filename(self.selected)
+        except (OSError, ValueError):
+            pass
+
+    def populate_walls(self):
+        while (child := self.flow.get_first_child()):
+            self.flow.remove(child)
+        files = []
+        for d in self.folders:
+            if os.path.isdir(d):
+                for n in sorted(os.listdir(d)):
+                    if n.lower().endswith(IMAGE_EXT):
+                        files.append(os.path.join(d, n))
+        for path in files:
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            pic.set_size_request(160, 100)
+            card = Gtk.Frame(child=pic)
+            card.add_css_class("card")
+            card.set_overflow(Gtk.Overflow.HIDDEN)
+            card.set_tooltip_text(os.path.basename(path))
+            child = Gtk.FlowBoxChild(child=card)
+            child.path = path
+            self.flow.append(child)
+            if path == self.selected:
+                self.flow.select_child(child)
+            threading.Thread(target=self._load_thumb, args=(pic, path), daemon=True).start()
+
+    def _load_thumb(self, pic, path):
+        try:
+            tex = thumbnail(path)
+        except OSError:
+            tex = None
+        if tex:
+            GLib.idle_add(pic.set_paintable, tex)
+
+    def populate_themes(self):
+        while (row := self.themes_list.get_first_child()):
+            self.themes_list.remove(row)
+        names = []
+        if os.path.isdir(THEMES_DIR):
+            names = sorted(n[:-5] for n in os.listdir(THEMES_DIR) if n.endswith(".json"))
+        if not names:
+            self.themes_list.append(Adw.ActionRow(title="No saved themes yet",
+                                                  subtitle="Use the menu: Save theme…"))
+            return
+        for name in names:
+            row = Adw.ActionRow(title=name, activatable=True)
+            try:
+                with open(os.path.join(THEMES_DIR, name + ".json")) as f:
+                    pal = json.load(f)
+                dots = Gtk.Box(spacing=3, valign=Gtk.Align.CENTER)
+                for i in (0, 1, 2, 4, 6, 7):
+                    sw = Gtk.DrawingArea(content_width=14, content_height=14)
+                    col = hex_to_rgb(pal["colors"]["color%d" % i])
+                    sw.set_draw_func(lambda a, cr, w, h, c=col: (cr.set_source_rgb(*c),
+                                                                 cr.arc(w / 2, h / 2, w / 2, 0, 6.3),
+                                                                 cr.fill()))
+                    dots.append(sw)
+                row.add_suffix(dots)
+            except (OSError, ValueError, KeyError):
+                continue
+            delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+            delete.add_css_class("flat")
+            delete.connect("clicked", self.on_delete_theme, name)
+            row.add_suffix(delete)
+            row.connect("activated", self.on_theme_activated, name)
+            self.themes_list.append(row)
+
+    # --- palette ---
+    def show_palette(self):
+        if not self.palette:
+            return
+        while (c := self.strip.get_first_child()):
+            self.strip.remove(c)
+        for i in range(16):
+            col = hex_to_rgb(self.palette["colors"]["color%d" % i])
+            sw = Gtk.DrawingArea()
+            sw.set_draw_func(lambda a, cr, w, h, c=col: (cr.set_source_rgb(*c),
+                                                         cr.rectangle(0, 0, w, h), cr.fill()))
+            self.strip.append(sw)
+        sem = self.semantic()
+        self._updating_buttons = True
+        for key, btn in self.color_btns.items():
+            btn.set_rgba(hex_to_rgba(sem[key]))
+        self._updating_buttons = False
+        self.bar.set_colors(sem)
+
+    def regenerate(self):
+        if not self.selected or self.keep_row.get_active():
+            return
+        self.gen_token += 1
+        token = self.gen_token
+        light = self.light_row.get_active()
+        backend = self.backends[self.backend_row.get_selected()]
+        sat = round(self.sat_row.get_value(), 2)
+        img = self.selected
+        self.spinner.set_spinning(True)
+
+        def work():
+            try:
+                pal = get_palette(img, light, backend, sat)
+                err = None
+            except Exception as e:  # pywal raises all kinds of things
+                pal, err = None, str(e) or e.__class__.__name__
+            GLib.idle_add(self._palette_done, token, pal, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _palette_done(self, token, pal, err):
+        if token != self.gen_token:
+            return
+        self.spinner.set_spinning(self.busy)
+        if err:
+            self.toast("Couldn't generate colors: " + err)
+            return
+        self.palette = pal
+        self.show_palette()
+
+    # --- events ---
+    def on_wall_activated(self, flow, child):
+        self.selected = child.path
+        self.picture.set_filename(child.path)
+        if self.keep_row.get_active():
+            return
+        self.regenerate()
+
+    def on_color_edited(self, btn, _pspec, key):
+        if self._updating_buttons or not self.palette:
+            return
+        h = rgba_to_hex(btn.get_rgba())
+        for k, _, (sect, name) in SEMANTIC:
+            if k == key:
+                self.palette[sect][name] = h
+                # the bright twin of color1-6 follows, like pywal does
+                if sect == "colors" and name in ("color1", "color2", "color4"):
+                    self.palette["colors"]["color%d" % (int(name[5:]) + 8)] = h
+                if key == "background":
+                    self.palette["colors"]["color0"] = h
+                if key == "foreground":
+                    self.palette["colors"]["color7"] = h
+                    self.palette["special"]["cursor"] = h
+        self.show_palette()
+
+    def on_add(self, *_):
+        dlg = Gtk.FileDialog(title="Add wallpapers")
+        f = Gtk.FileFilter()
+        f.set_name("Images")
+        f.add_mime_type("image/*")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(f)
+        dlg.set_filters(store)
+        dlg.open_multiple(self, None, self._add_done)
+
+    def _add_done(self, dlg, res):
+        try:
+            files = dlg.open_multiple_finish(res)
+        except GLib.Error:
+            return
+        dest = self._ensure_dir(self.folders[0])
+        n = 0
+        for i in range(files.get_n_items()):
+            src = files.get_item(i).get_path()
+            if src and not src.startswith(dest + os.sep):
+                try:
+                    shutil.copy2(src, unique_path(dest, os.path.basename(src)))
+                    n += 1
+                except OSError as e:
+                    self.toast("Couldn't add %s: %s" % (os.path.basename(src), e))
+        self.populate_walls()
+        self.toast("Added %d image%s to %s" % (n, "" if n == 1 else "s", dest))
+
+    def on_save(self, *_):
+        if not self.palette:
+            return
+        entry = Gtk.Entry(placeholder_text="Theme name", activates_default=True)
+        dlg = Adw.AlertDialog(heading="Save theme", extra_child=entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("save", "Save")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+
+        def done(d, res):
+            if d.choose_finish(res) != "save":
+                return
+            name = "".join(c for c in entry.get_text().strip() if c not in "/\\\0") or "theme"
+            pal = copy.deepcopy(self.palette)
+            pal["wallpaper"] = self.selected or pal.get("wallpaper", "")
+            with open(os.path.join(self._ensure_dir(THEMES_DIR), name + ".json"), "w") as f:
+                json.dump(pal, f, indent=4)
+            self.populate_themes()
+            self.toast("Saved “%s”" % name)
+
+        dlg.choose(self, None, done)
+
+    def on_theme_activated(self, row, name):
+        try:
+            with open(os.path.join(THEMES_DIR, name + ".json")) as f:
+                pal = json.load(f)
+        except (OSError, ValueError) as e:
+            self.toast(str(e))
+            return
+        self.palette = pal
+        wp = pal.get("wallpaper")
+        if wp and os.path.exists(wp):
+            self.selected = wp
+            self.picture.set_filename(wp)
+        self.show_palette()
+        self.toast("Loaded “%s” — press Apply to use it" % name)
+
+    def on_delete_theme(self, btn, name):
+        try:
+            os.remove(os.path.join(THEMES_DIR, name + ".json"))
+        except OSError:
+            pass
+        self.populate_themes()
+
+    # --- apply ---
+    def on_apply(self, *_):
+        if not self.palette or not self.selected:
+            self.toast("Pick a wallpaper first")
+            return
+        self.settings.update({
+            "light": self.light_row.get_active(),
+            "backend": self.backends[self.backend_row.get_selected()],
+            "sat": round(self.sat_row.get_value(), 2),
+            "folders": self.folders,
+        })
+        save_settings(self.settings)
+        keep = self.keep_row.get_active()
+        pal = copy.deepcopy(self.palette)
+        pal["wallpaper"] = self.selected
+        self.set_busy(True)
+        threading.Thread(target=self._apply_work, args=(pal, keep), daemon=True).start()
+
+    def _apply_work(self, pal, keep):
+        msgs = []
+        try:
+            if not keep:
+                os.makedirs(APP_CACHE, exist_ok=True)
+                tp = os.path.join(APP_CACHE, "current.json")
+                with open(tp, "w") as f:
+                    json.dump(pal, f, indent=4)
+                # exports every pywal template: terminals, dunst, penumbra-colors.h, ...
+                r = subprocess.run(["wal", "--theme", tp, "-n", "-q"], capture_output=True,
+                                   text=True, timeout=60)
+                if r.returncode != 0:
+                    msgs.append("wal failed: " + (r.stderr.strip() or str(r.returncode)))
+                # keep the source tree in sync for the next build
+                hdr = os.path.join(WAL_CACHE, "penumbra-colors.h")
+                dst = os.path.join(PENUMBRA_SRC, "wal_colors.h")
+                if os.path.exists(hdr) and os.access(PENUMBRA_SRC, os.W_OK):
+                    shutil.copyfile(hdr, dst)
+                ws = shutil.which("wal-system") or os.path.join(HOME, ".local/bin/wal-system")
+                if os.access(ws, os.X_OK):
+                    subprocess.run([ws], capture_output=True, timeout=120)
+
+            # penumbra: live, via its watched theme file
+            lines = ["wallpaper=" + pal["wallpaper"]]
+            if not keep:
+                for key, _, (sect, name) in SEMANTIC:
+                    lines.append("%s=%s" % (key, pal[sect][name]))
+            else:
+                try:
+                    with open(PENUMBRA_THEME) as f:
+                        lines += [l.rstrip("\n") for l in f if not l.startswith("wallpaper=")]
+                except OSError:
+                    pass
+            os.makedirs(os.path.dirname(PENUMBRA_THEME), exist_ok=True)
+            tmp = PENUMBRA_THEME + ".tmp"
+            with open(tmp, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp, PENUMBRA_THEME)
+
+            self._sync_greeter(pal, keep)
+
+            if not keep:
+                # the on-screen keyboard reads its colors at start; penumbra restarts it
+                subprocess.run(["pkill", "-x", "wvkbd-mobintl"], capture_output=True)
+        except Exception as e:
+            msgs.append(str(e))
+        GLib.idle_add(self._apply_done, msgs)
+
+    @staticmethod
+    def _sync_greeter(pal, keep):
+        """Gives the login screen the same wallpaper and colors."""
+        if not os.access(GREETER_DATA, os.W_OK):
+            return
+        tmp = os.path.join(GREETER_DATA, ".wallpaper.tmp")
+        shutil.copyfile(pal["wallpaper"], tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(GREETER_DATA, "wallpaper"))
+        if keep:
+            return
+        sem = {key: pal[sect][name] for key, _, (sect, name) in SEMANTIC}
+        tmp = os.path.join(GREETER_DATA, ".colors.tmp")
+        with open(tmp, "w") as f:
+            json.dump(sem, f, indent=2)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(GREETER_DATA, "colors.json"))
+
+    def _apply_done(self, msgs):
+        self.set_busy(False)
+        self.toast(msgs[0] if msgs else "Theme applied")
+
+
+# ---------------------------------------------------------------------------
+# Bar / Windows / Motion / Keys tabs: ~/.config/penumbra/settings
+# ---------------------------------------------------------------------------
+
+SETTINGS_FILE = os.path.join(CONFIG, "penumbra", "settings")
+CURRENT_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
+                            "penumbra-settings.current")
+KEYS_FILE = os.path.join(PENUMBRA_SRC, "config", "config_keys.h")
+
+# penumbra's compiled-in values, used only until penumbra has written
+# penumbra-settings.current (i.e. while an older build is running)
+FALLBACK = {
+    "showbar": "1", "barpos": "bottom", "barreserve": "0", "barabovewindows": "1",
+    "barfont": "monospace", "barfontsize": "12", "barvpad": "5", "barlrpad": "12",
+    "barmodulegap": "8", "barlengthpct": "0", "baralign": "center",
+    "barmodules": "distro,tags,canvas,title,spacer,launch,kbd,rotate,full,kill,wifi,"
+                  "bluetooth,volume,brightness,battery,status",
+    "barclockfmt": "penumbra | %H:%M", "barseptext": "", "bardistro": "auto",
+    "bartags": "I,II,III,IV,V,VI,VII,VIII,IX", "bartaghideempty": "1",
+    "bartagalwaysshow": "4", "baroccstyle": "none", "bartagdeco": "none",
+    "baranimtag": "1", "barslider": "1", "barsliderw": "80", "bartouchbtns": "1",
+    "barlaunchalways": "1", "barkbdalways": "1", "bartitlemax": "60",
+    "blur": "1", "blurstrength": "5", "bluradaptive": "1",
+    "activeopacity": "1", "inactiveopacity": "0.9", "sloppyfocus": "1",
+    "tilegapsin": "8", "tilegapsout": "14", "tilesplit": "0.5", "tilelayout": "dwindle",
+    "focusborder": "1", "focusborderpx": "2", "borderunfocused": "1", "unfocusedborderpx": "1",
+    "separate": "1", "windowgap": "8", "animatefocus": "1", "focusduration": "0.22",
+    "wallpaper_mode": "1", "wallpaper_fit": "cover", "wallpaper_zoom_strength": "1",
+    "wallpaper_pan_factor": "0.55", "wallpaper_zoom_factor": "0.25",
+    "parallax": "1", "parallaxpointer": "24", "parallaxdots": "1", "parallaxdrift": "6",
+    "windowparallax": "0.08",
+    "animatetag": "1", "tagduration": "0.4", "animatecanvas": "1", "canvasduration": "0.7",
+    "animateopen": "1", "openduration": "0.4", "animateclose": "1", "closeduration": "0.4",
+    "animatezoom": "1.5", "zoomduration": "0.55", "animatetile": "1", "tileduration": "0.35",
+    "animateinertia": "1", "frameguard": "1",
+    "animations": "1", "animspeed": "1", "openstyle": "zoom", "closestyle": "zoom",
+    "tagstyle": "anim", "animatefullscreen": "1", "fullscreenduration": "0.28",
+    "animateurgent": "1", "clickripple": "0",
+    "orbitenable": "1", "orbitspeed": "14", "orbitgap": "36", "orbitrings": "1",
+    "orbitringalpha": "0.35", "orbitpitch": "38", "orbit3d": "0",
+    "globeenable": "1", "globeradius": "1200", "globefov": "1", "globespin": "4",
+    "globegrid": "1", "globeghosts": "0", "globeinspectmax": "2", "globeanimate": "1",
+    "globeeye": "1", "globeeyestrength": "70", "globeiris": "1",
+    "globestyle": "eye", "eyesize": "46", "eyegaze": "1", "eyeblink": "1",
+}
+
+MODULES = [  # (name in penumbra, label)
+    ("tags", "Tags"), ("canvas", "Canvas position"), ("title", "Window title"),
+    ("spacer", "Spacer (pushes the rest to the end)"),
+    ("launch", "Apps button"), ("kbd", "Keyboard button"), ("rotate", "Rotate button"),
+    ("full", "Fullscreen button"), ("kill", "Close-window button"),
+    ("wifi", "Wi-Fi"), ("bluetooth", "Bluetooth"), ("distro", "Distro logo"), ("volume", "Volume"),
+    ("brightness", "Brightness"), ("battery", "Battery"), ("cpu", "CPU"), ("ram", "RAM"),
+    ("temp", "Temperature"), ("layout", "Keyboard layout"), ("status", "Clock / status"),
+]
+MODULE_LABEL = dict(MODULES)
+
+TAG_PRESETS = [
+    ("Roman", "I,II,III,IV,V,VI,VII,VIII,IX"),
+    ("Numbers", "1,2,3,4,5,6,7,8,9"),
+    ("Japanese", "一,二,三,四,五,六,七,八,九"),
+    ("Dots", "●,●,●,●,●,●,●,●,●"),
+    ("Letters", "a,b,c,d,e,f,g,h,i"),
+]
+
+
+def fmt_num(v):
+    return "%d" % v if float(v).is_integer() else "%g" % v
+
+
+class SettingsStore:
+    """Values shown in the app and the overrides written for penumbra."""
+
+    def __init__(self, toast):
+        self.toast = toast
+        self.defaults = dict(FALLBACK)
+        self.current = {}
+        self.live = False
+        try:
+            with open(CURRENT_FILE) as f:
+                for line in f:
+                    k, _, v = line.rstrip("\n").partition("=")
+                    if k.endswith(".default"):
+                        self.defaults[k[:-8]] = v
+                    elif k:
+                        self.current[k] = v
+            self.live = True
+        except OSError:
+            pass
+        self.overrides = {}
+        try:
+            with open(SETTINGS_FILE) as f:
+                for line in f:
+                    if line.startswith("#") or "=" not in line:
+                        continue
+                    k, _, v = line.rstrip("\n").partition("=")
+                    self.overrides[k] = v
+        except OSError:
+            pass
+        self._timer = 0
+
+    def get(self, key):
+        # penumbra-settings.current only differs from the defaults by what the
+        # settings file overrides, so overrides + defaults is the full picture
+        return self.overrides.get(key, self.defaults.get(key, ""))
+
+    def set(self, key, value):
+        if value == self.defaults.get(key):
+            self.overrides.pop(key, None)
+        else:
+            self.overrides[key] = value
+        self._schedule()
+
+    def reset(self, keys):
+        for k in keys:
+            self.overrides.pop(k, None)
+        self._schedule()
+
+    def _schedule(self):
+        # spin buttons fire on every step: write once they settle
+        if self._timer:
+            GLib.source_remove(self._timer)
+        self._timer = GLib.timeout_add(250, self._write)
+
+    def flush(self):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._write()
+
+    def _write(self):
+        self._timer = 0
+        try:
+            os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+            tmp = SETTINGS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write("# penumbra live settings (penumbra-settings); delete a line to reset it\n")
+                for k in sorted(self.overrides):
+                    f.write("%s=%s\n" % (k, self.overrides[k]))
+            os.replace(tmp, SETTINGS_FILE)  # penumbra reacts to the rename
+        except OSError as e:
+            self.toast("Couldn't save settings: %s" % e)
+        return False
+
+
+class SettingsPage:
+    """Helpers that make Adw rows bound to one setting each."""
+
+    def __init__(self, store, title, description=None):
+        self.store = store
+        self.keys = []
+        self.resetters = []
+        self.page = Adw.PreferencesPage()
+        self.title = title
+
+    def group(self, title, description=None):
+        g = Adw.PreferencesGroup(title=title)
+        if description:
+            g.set_description(description)
+        self.page.add(g)
+        return g
+
+    def _track(self, key, refresh):
+        self.keys.append(key)
+        self.resetters.append(refresh)
+
+    def switch(self, g, key, title, subtitle=None):
+        row = Adw.SwitchRow(title=title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+
+        def refresh():
+            row.set_active(num(self.store.get(key) or 0) != 0)
+        refresh()
+        row.connect("notify::active", lambda r, _p: self.store.set(key, "1" if r.get_active() else "0"))
+        g.add(row)
+        self._track(key, refresh)
+        return row
+
+    def spin(self, g, key, title, lo, hi, step, digits=0, subtitle=None):
+        row = Adw.SpinRow.new_with_range(lo, hi, step)
+        row.set_title(title)
+        row.set_digits(digits)
+        if subtitle:
+            row.set_subtitle(subtitle)
+
+        def refresh():
+            try:
+                row.set_value(float(self.store.get(key)))
+            except ValueError:
+                pass
+        refresh()
+        row.connect("notify::value", lambda r, _p: self.store.set(
+            key, fmt_num(round(r.get_value(), digits))))
+        g.add(row)
+        self._track(key, refresh)
+        return row
+
+    def scale(self, g, key, title, lo, hi, step, subtitle=None):
+        row = Adw.ActionRow(title=title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        sc.set_hexpand(True)
+        sc.set_size_request(220, -1)
+        sc.set_valign(Gtk.Align.CENTER)
+        sc.set_draw_value(True)
+        sc.set_value_pos(Gtk.PositionType.RIGHT)
+        sc.set_digits(0)
+        for i in range(int((hi - lo) / step) + 1):
+            sc.add_mark(lo + i * step, Gtk.PositionType.BOTTOM, None)
+
+        def refresh():
+            try:
+                sc.set_value(float(self.store.get(key)))
+            except ValueError:
+                pass
+        refresh()
+        sc.connect("value-changed", lambda r: self.store.set(key, fmt_num(round(r.get_value()))))
+        row.add_suffix(sc)
+        g.add(row)
+        self._track(key, refresh)
+        return row
+
+    def combo(self, g, key, title, options, subtitle=None):
+        """options: [(value, label)]"""
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new([l for _, l in options]))
+        if subtitle:
+            row.set_subtitle(subtitle)
+        values = [v for v, _ in options]
+
+        def refresh():
+            v = self.store.get(key)
+            if v in values:
+                row.set_selected(values.index(v))
+        refresh()
+        row.connect("notify::selected", lambda r, _p: self.store.set(key, values[r.get_selected()]))
+        g.add(row)
+        self._track(key, refresh)
+        return row
+
+    def entry(self, g, key, title):
+        row = Adw.EntryRow(title=title, show_apply_button=True)
+
+        def refresh():
+            row.set_text(self.store.get(key))
+        refresh()
+        row.connect("apply", lambda r: self.store.set(key, r.get_text()))
+        g.add(row)
+        self._track(key, refresh)
+        return row
+
+    def reset_button(self, keys=None):
+        g = Adw.PreferencesGroup()
+        btn = Gtk.Button(label="Reset %s to defaults" % self.title.lower(),
+                         halign=Gtk.Align.CENTER)
+        btn.add_css_class("pill")
+
+        def do_reset(_b):
+            self.store.reset(keys or self.keys)
+            for r in self.resetters:
+                r()
+        btn.connect("clicked", do_reset)
+        g.add(btn)
+        self.page.add(g)
+
+
+class ModuleEditor(Adw.PreferencesGroup):
+    """Bar modules: on/off and order."""
+
+    def __init__(self, store):
+        super().__init__(title="Modules",
+                         description="What the bar shows, left to right (top to bottom on a side bar)")
+        self.store = store
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.add_css_class("boxed-list")
+        self.add(self.list)
+        self.refresh()
+
+    def _order(self):
+        on = [m for m in self.store.get("barmodules").split(",") if m in MODULE_LABEL]
+        off = [m for m, _ in MODULES if m not in on]
+        return on, off
+
+    def refresh(self):
+        while (row := self.list.get_first_child()):
+            self.list.remove(row)
+        on, off = self._order()
+        for i, m in enumerate(on + off):
+            enabled = m in on
+            row = Adw.ActionRow(title=MODULE_LABEL[m])
+            if not enabled:
+                row.add_css_class("dim-label")
+            sw = Gtk.Switch(active=enabled, valign=Gtk.Align.CENTER)
+            sw.connect("notify::active", self._toggled, m)
+            for icon, d in (("go-up-symbolic", -1), ("go-down-symbolic", 1)):
+                b = Gtk.Button(icon_name=icon, valign=Gtk.Align.CENTER)
+                b.add_css_class("flat")
+                b.set_sensitive(enabled and 0 <= i + d < len(on))
+                b.connect("clicked", self._move, m, d)
+                row.add_suffix(b)
+            row.add_suffix(sw)
+            row.set_activatable_widget(sw)
+            self.list.append(row)
+
+    def _save(self, on):
+        self.store.set("barmodules", ",".join(on))
+        GLib.idle_add(self.refresh)
+
+    def _toggled(self, sw, _p, m):
+        on, _ = self._order()
+        if sw.get_active() and m not in on:
+            # new modules go before the clock if there is one
+            on.insert(on.index("status") if "status" in on else len(on), m)
+        elif not sw.get_active() and m in on:
+            on.remove(m)
+        else:
+            return
+        self._save(on)
+
+    def _move(self, _b, m, d):
+        on, _ = self._order()
+        i = on.index(m)
+        j = i + d
+        if 0 <= j < len(on):
+            on[i], on[j] = on[j], on[i]
+            self._save(on)
+
+
+def build_bar(store):
+    p = SettingsPage(store, "Bar")
+
+    g = p.group("Position")
+    p.switch(g, "showbar", "Show the bar")
+    p.combo(g, "barpos", "Edge", [("bottom", "Bottom"), ("top", "Top"),
+                                  ("left", "Left"), ("right", "Right")])
+    p.switch(g, "barreserve", "Reserve space", "Windows stay clear of the bar instead of going under it")
+    p.switch(g, "barabovewindows", "Draw above windows")
+    p.spin(g, "barlengthpct", "Length", 0, 100, 5, subtitle="% of the screen edge; 0 = full width")
+    p.combo(g, "baralign", "Placement of a shorter bar",
+            [("start", "Start"), ("center", "Center"), ("end", "End")])
+
+    g = p.group("Look")
+    font = Adw.ActionRow(title="Font")
+    fbtn = Gtk.FontDialogButton(dialog=Gtk.FontDialog(), level=Gtk.FontLevel.FAMILY,
+                                use_font=True, valign=Gtk.Align.CENTER)
+
+    def font_refresh():
+        fbtn.set_font_desc(Pango.FontDescription.from_string(store.get("barfont")))
+    font_refresh()
+
+    def font_changed(b, _p):
+        d = b.get_font_desc()
+        if d and d.get_family():
+            store.set("barfont", d.get_family())
+    fbtn.connect("notify::font-desc", font_changed)
+    font.add_suffix(fbtn)
+    g.add(font)
+    p._track("barfont", font_refresh)
+    p.spin(g, "barfontsize", "Font size", 6, 40, 1)
+    p.spin(g, "barvpad", "Height padding", 0, 40, 1, subtitle="Space above and below the text")
+    p.spin(g, "barlrpad", "Text padding", 0, 60, 1, subtitle="Space around each item")
+    p.spin(g, "barmodulegap", "Gap between modules", 0, 60, 1)
+    p.entry(g, "barseptext", "Separator text (e.g. │ or ·), empty = none")
+    p.entry(g, "bardistro", "Distro logo: auto, or gentoo, arch, debian …")
+
+    mods = ModuleEditor(store)
+    p.page.add(mods)
+    p._track("barmodules", mods.refresh)
+
+    g = p.group("Tags")
+    tags = p.entry(g, "bartags", "Labels, comma separated")
+    preset = Adw.ComboRow(title="Preset",
+                          model=Gtk.StringList.new(["Custom"] + [n for n, _ in TAG_PRESETS]))
+
+    def preset_refresh():
+        cur = store.get("bartags")
+        idx = next((i + 1 for i, (_, v) in enumerate(TAG_PRESETS) if v == cur), 0)
+        preset.set_selected(idx)
+    preset_refresh()
+
+    def preset_changed(r, _p):
+        i = r.get_selected()
+        if i > 0:
+            store.set("bartags", TAG_PRESETS[i - 1][1])
+            tags.set_text(TAG_PRESETS[i - 1][1])
+    preset.connect("notify::selected", preset_changed)
+    g.add(preset)
+    p.resetters.append(preset_refresh)
+    p.switch(g, "bartaghideempty", "Hide empty tags")
+    p.spin(g, "bartagalwaysshow", "Always show the first", 0, 9, 1, subtitle="tags, even when empty")
+    p.combo(g, "baroccstyle", "Mark tags that have windows",
+            [("none", "No"), ("dwm", "Square (dwm)"), ("dot", "Dot"), ("line", "Line")])
+    p.combo(g, "bartagdeco", "Active tag line",
+            [("none", "None"), ("inner", "Inner"), ("outer", "Outer"), ("both", "Both"),
+             ("border", "Border")])
+    p.switch(g, "baranimtag", "Animate the active tag")
+
+    g = p.group("Clock and title")
+    p.entry(g, "barclockfmt", "Clock format (%H:%M, %a %d %b, %S …)")
+    p.spin(g, "bartitlemax", "Longest window title", 0, 300, 5, subtitle="characters; 0 = no limit")
+
+    g = p.group("Buttons and sliders")
+    p.switch(g, "barlaunchalways", "Always show “apps”")
+    p.switch(g, "barkbdalways", "Always show “kbd”")
+    p.combo(g, "bartouchbtns", "Other touch buttons",
+            [("0", "Never"), ("1", "In tablet mode or after a touch"), ("2", "Always")])
+    p.switch(g, "barslider", "Volume and brightness sliders")
+    p.spin(g, "barsliderw", "Slider length", 20, 300, 5)
+
+    p.reset_button()
+    return p.page
+
+
+def build_windows(store):
+    p = SettingsPage(store, "Windows")
+    g = p.group("Blur")
+    blur = p.switch(g, "blur", "Blur behind see-through windows")
+    strength = p.scale(g, "blurstrength", "Strength", 1, 10, 1)
+    adaptive = p.switch(g, "bluradaptive", "Adaptive", "Lighter on battery, paused while animating")
+
+    def blur_sensitive(*_):
+        for r in (strength, adaptive):
+            r.set_sensitive(blur.get_active())
+    blur.connect("notify::active", blur_sensitive)
+    p.resetters.append(blur_sensitive)  # runs after the switch's own refresh
+    blur_sensitive()
+    g = p.group("Opacity")
+    p.spin(g, "activeopacity", "Focused window", 0.1, 1.0, 0.05, 2)
+    p.spin(g, "inactiveopacity", "Other windows", 0.1, 1.0, 0.05, 2,
+           subtitle="Blur shows through windows below 1.0")
+    g = p.group("Focus")
+    p.switch(g, "sloppyfocus", "Focus follows the mouse")
+    p.switch(g, "focusborder", "Border on the focused window")
+    p.scale(g, "focusborderpx", "Border width", 0, 12, 1)
+    p.switch(g, "borderunfocused", "Thin outline on other windows", "Off = only the focused window has a border")
+    p.scale(g, "unfocusedborderpx", "Outline width", 0, 6, 1)
+    p.switch(g, "frameguard", "Redraw only when something changes (saves battery)")
+    g = p.group("Separation", "Floating windows that were moved, resized or opened slide apart")
+    p.switch(g, "separate", "Keep floating windows apart")
+    p.scale(g, "windowgap", "Gap between them", 0, 40, 1, subtitle="pixels")
+    g = p.group("Tiling", "Per tag with Super+T; Super+Ctrl+T cycles the layout, Super+Ctrl+H / L resize it")
+    p.combo(g, "tilelayout", "Default layout",
+            [("dwindle", "Dwindle"), ("master", "Master + stack"), ("centered", "Centered master"),
+             ("columns", "Columns"), ("grid", "Grid"), ("monocle", "Monocle")])
+    p.spin(g, "tilegapsin", "Gap between windows", 0, 100, 1)
+    p.spin(g, "tilegapsout", "Gap to the screen edge", 0, 100, 1)
+    p.spin(g, "tilesplit", "First split", 0.1, 0.9, 0.05, 2, subtitle="share of the first window / the master")
+    g = p.group("Wallpaper")
+    p.combo(g, "wallpaper_mode", "Wallpaper",
+            [("1", "Moves with the canvas"), ("0", "Fixed to the screen")])
+    p.combo(g, "wallpaper_fit", "Fixed wallpaper fit",
+            [("cover", "Fill (crop)"), ("contain", "Fit inside"), ("stretch", "Stretch")])
+    p.spin(g, "wallpaper_pan_factor", "Parallax when panning", 0, 1, 0.05, 2,
+           subtitle="0 = still, 1 = moves with the windows (times the master strength below)")
+    p.spin(g, "wallpaper_zoom_strength", "Zoom with the canvas", 0, 1, 0.05, 2,
+           subtitle="0 = never zooms, 1 = zooms like the windows")
+    p.reset_button()
+    return p.page
+
+
+def build_motion(store):
+    p = SettingsPage(store, "Motion")
+    g = p.group("Animations", "Turn one off, or set how long it takes (seconds)")
+    for onkey, durkey, title in (
+            ("animateopen", "openduration", "Window opens"),
+            ("animateclose", "closeduration", "Window closes"),
+            ("animatetag", "tagduration", "Switching tags"),
+            ("animatecanvas", "canvasduration", "Panning the canvas"),
+            ("animatezoom", "zoomduration", "Zooming"),
+            ("animatetile", "tileduration", "Tiling slides and layout changes"),
+            ("animatefocus", "focusduration", "Focus border fade and pop")):
+        exp = Adw.ExpanderRow(title=title, show_enable_switch=True)
+
+        def refresh(exp=exp, onkey=onkey):
+            exp.set_enable_expansion(num(store.get(onkey) or 0) != 0)
+        refresh()
+        exp.connect("notify::enable-expansion", lambda e, _p, k=onkey: store.set(
+            k, "1" if e.get_enable_expansion() else "0"))
+        p._track(onkey, refresh)
+        dur = Adw.SpinRow.new_with_range(0.05, 3.0, 0.05)
+        dur.set_title("Duration")
+        dur.set_digits(2)
+
+        def drefresh(dur=dur, durkey=durkey):
+            dur.set_value(num(store.get(durkey) or 0.3, 0.3))
+        drefresh()
+        dur.connect("notify::value", lambda r, _p, k=durkey: store.set(k, fmt_num(round(r.get_value(), 2))))
+        p._track(durkey, drefresh)
+        exp.add_row(dur)
+        g.add(exp)
+    p.switch(g, "animateinertia", "Flicked windows glide", "Floating windows keep moving a bit after you let go")
+    g = p.group("Extra animations", "Styles and speed of the window animations")
+    p.switch(g, "animations", "Animations", "Off = everything is instant")
+    p.spin(g, "animspeed", "Speed", 0.25, 3, 0.05, 2, subtitle="1 = normal, 2 = twice as fast, 0.5 = half as fast")
+    p.combo(g, "openstyle", "Window opens like", [("zoom", "Zoom"), ("pop", "Pop (overshoot)"),
+            ("slide", "Slide up"), ("drop", "Drop in"), ("fade", "Fade")])
+    p.combo(g, "closestyle", "Window closes like", [("zoom", "Zoom"), ("shrink", "Shrink"),
+            ("slide", "Slide down"), ("fade", "Fade"), ("pop", "Pop")])
+    p.combo(g, "tagstyle", "Switching tags", [("slide", "Slide the view"), ("fade", "Fade out"),
+            ("anim", "Close and open animations"), ("through", "Zoom through")])
+    p.switch(g, "animatefullscreen", "Fullscreen grows", "The window grows to the screen and shrinks back")
+    p.spin(g, "fullscreenduration", "Fullscreen duration", 0.05, 3, 0.05, 2, subtitle="seconds")
+    p.switch(g, "animateurgent", "Urgent windows wiggle", "Shake and pulse the border when a window asks for attention")
+    p.switch(g, "clickripple", "Click ripple", "A soft disc where you click or touch")
+    g = p.group("Orbit", "Super+Shift+O: the focused window in the middle, the others circle it (Super+Shift+S: 3D)")
+    p.switch(g, "orbitenable", "Orbit mode", "Off = the orbit keys do nothing")
+    p.scale(g, "orbitspeed", "Speed", -60, 60, 1, subtitle="degrees per second, negative = reverse (Super+] / Super+[)")
+    p.scale(g, "orbitgap", "Gap", 0, 200, 5, subtitle="space between the windows on the ring")
+    p.switch(g, "orbitrings", "Show rings", "The dotted ring (Super+P while orbiting)")
+    p.spin(g, "orbitringalpha", "Ring brightness", 0, 1, 0.05, 2, subtitle="0 = invisible, 1 = solid")
+    p.scale(g, "orbitpitch", "3D tilt", 6, 89, 1, subtitle="degrees; lower = flatter view")
+    p.switch(g, "orbit3d", "Start in 3D", "Begin orbiting in the tilted view")
+    g = p.group("Globe", "Super+G: all windows on the inside of a big sphere; Super+I inspects one")
+    p.switch(g, "globeenable", "Globe mode", "Off = the globe keys do nothing")
+    p.combo(g, "globestyle", "Style", [("eye", "Little eye"), ("globe", "Big globe")],
+            subtitle="Eye: all windows sit inside a small eye; globe: you stand inside a sphere of windows")
+    p.scale(g, "eyesize", "Eye size", 20, 80, 2, subtitle="percent; the eye style only")
+    p.switch(g, "eyegaze", "Eye follows the pointer", "The iris and the windows look towards the mouse (eye style)")
+    p.switch(g, "eyeblink", "Eye blinks", "Every few seconds and when a window is clicked (eye style)")
+    p.scale(g, "globeradius", "Radius", 400, 4000, 100, subtitle="canvas pixels; bigger = smaller windows, further apart")
+    p.spin(g, "globefov", "Field of view", 0.4, 2.5, 0.1, 1, subtitle="zoom of the view (mouse wheel while in the globe)")
+    p.scale(g, "globespin", "Idle drift", -30, 30, 1, subtitle="degrees per second while nothing is touched, 0 = off")
+    p.switch(g, "globegrid", "Wireframe", "Dotted latitude and longitude lines of the sphere")
+    p.switch(g, "globeghosts", "Far-side ghosts", "Windows behind you show as small dim ghosts")
+    p.spin(g, "globeinspectmax", "Inspect size", 1, 4, 0.25, 2, subtitle="biggest size factor of an inspected window")
+    p.switch(g, "globeanimate", "Fly in and out", "Windows glide to and from the globe")
+    p.switch(g, "globeeye", "Eye look", "Vignette, depth shadows and darkened edges like inside an eye")
+    p.scale(g, "globeeyestrength", "Eye strength", 0, 100, 5, subtitle="percent; scales vignette, shadows and edge darkening")
+    p.switch(g, "globeiris", "Iris rings", "Faint rings in the middle of the view (needs the wireframe)")
+    g = p.group("Parallax", "Depth effects; the master strength scales all of them (0 = off)")
+    p.spin(g, "parallax", "Master strength", 0, 2, 0.1, 1, subtitle="0 = no parallax at all, 1 = normal")
+    p.spin(g, "wallpaper_zoom_factor", "Wallpaper depth when zooming", 0, 1, 0.05, 2,
+           subtitle="0 = none, higher = the wallpaper scales more with the zoom")
+    p.scale(g, "parallaxpointer", "Wallpaper follows the pointer", 0, 80, 1, subtitle="pixels it shifts against the pointer, 0 = off")
+    p.switch(g, "parallaxdots", "Floating dots", "Faint dots in front of the wallpaper that move faster than the canvas")
+    p.spin(g, "parallaxdrift", "Dot drift", 0, 60, 1, 0, subtitle="pixels per second upward, 0 = still")
+    p.spin(g, "windowparallax", "Window depth", 0, 0.3, 0.01, 2, subtitle="windows behind the focused one lag while the canvas pans")
+    p.reset_button()
+    return p.page
+
+
+# ---------------------------------------------------------------------------
+# Fetch tab: ~/.config/fastfetch/config.jsonc (not penumbra's settings file)
+# ---------------------------------------------------------------------------
+
+FETCH_CONFIG = os.path.join(CONFIG, "fastfetch", "config.jsonc")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+FETCH_SIDES = [("left", "Left"), ("right", "Right"), ("top", "Top")]
+
+
+def strip_jsonc(text):
+    """Drops // and /* */ comments (outside strings) and trailing commas."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    # trailing commas, again leaving string contents alone
+    text, out, i = "".join(out), [], 0
+    n = len(text)
+    close = re.compile(r"\s*[}\]]")
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "," and close.match(text, i + 1):
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def have_chafa():
+    # the chafa *command* is enough: the picture is pre-rendered with it (on
+    # Bedrock a chafa from another stratum works, its library would not)
+    return bool(shutil.which("chafa"))
+
+
+FETCH_LOGO = os.path.join(CACHE, "penumbra", "fetch-logo.ans")   # rendered picture
+FETCH_STATE = os.path.join(CONFIG, "penumbra", "fetch.json")      # which picture, size
+
+
+def render_logo(picture, width, height):
+    """Draws picture as colored block characters into FETCH_LOGO with the
+    chafa command; returns an error string or None."""
+    size = "%dx%d" % (width, height) if height else "%dx" % width
+    try:
+        # character version for st (foot shows the real image as sixel);
+        # plain blocks look best with st's Xanh Mono font
+        r = subprocess.run(["chafa", "--format", "symbols", "--animate", "off",
+                            "--symbols", "block+border+space-wide-inverted",
+                            "--color-space", "din99d", "--work", "9",
+                            "--size", size, picture],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    if r.returncode != 0 or not r.stdout:
+        return r.stderr.decode(errors="replace").strip() or "chafa failed"
+    # drop the cursor hide/show codes chafa adds around its output
+    out = r.stdout.replace(b"\x1b[?25l", b"").replace(b"\x1b[?25h", b"")
+    os.makedirs(os.path.dirname(FETCH_LOGO), exist_ok=True)
+    tmp = FETCH_LOGO + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(out)
+    os.replace(tmp, FETCH_LOGO)
+    return None
+
+
+class FetchStore:
+    """The few fastfetch settings the Fetch tab edits; everything else in the
+    config is kept as it is."""
+
+    def __init__(self, toast):
+        self.toast = toast
+        self.cfg = {}
+        self.error = None   # set when the file exists but can't be parsed: never write then
+        self._gen = 0
+        try:
+            with open(FETCH_CONFIG) as f:
+                self.cfg = json.loads(strip_jsonc(f.read()))
+            if not isinstance(self.cfg, dict):
+                raise ValueError("top level is not an object")
+        except FileNotFoundError:
+            self.cfg = {}
+        except (OSError, ValueError) as e:
+            self.cfg, self.error = {}, str(e)
+        logo = self.cfg.get("logo")
+        logo = logo if isinstance(logo, dict) else {}
+        try:
+            with open(FETCH_STATE) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            st = {}
+        self.picture = st.get("picture", "") if logo.get("type") in ("sixel", "file-raw") else ""
+        self.width = num(st.get("width") or 30, 30, int)
+        self.height = num(st.get("height") or 0, 0, int)
+        side = logo.get("position", "right")
+        self.side = side if side in dict(FETCH_SIDES) else "right"
+        mods = self.cfg.get("modules")
+        self.colors = not isinstance(mods, list) or "colors" in mods
+        self._timer = 0
+
+    def changed(self):
+        if self.error:
+            return
+        if self._timer:
+            GLib.source_remove(self._timer)
+        self._timer = GLib.timeout_add(250, self._write)
+
+    def _apply(self):
+        if self.picture:
+            # foot: the real image (sixel); st gets FETCH_LOGO through the
+            # fastfetch function in fish's config
+            logo = {"type": "sixel", "source": self.picture, "width": self.width,
+                    "position": self.side, "padding": {"left": 1, "right": 3}}
+            if self.height:
+                logo["height"] = self.height
+        else:
+            logo = {"type": "small", "position": self.side}
+        self.cfg["logo"] = logo
+        mods = self.cfg.get("modules")
+        if not isinstance(mods, list):
+            return
+        if self.colors and "colors" not in mods:
+            if mods and mods[-1] != "break":
+                mods.append("break")
+            mods.append("colors")
+        elif not self.colors and "colors" in mods:
+            i = mods.index("colors")
+            del mods[i]
+            if i > 0 and mods[i - 1] == "break":
+                del mods[i - 1]
+
+    def _write(self, done=None, sync=False):
+        """Renders the picture (in a thread unless sync), then writes the
+        config; done() runs afterwards."""
+        self._timer = 0
+        if self.error:
+            return False
+        self._gen += 1
+        gen = self._gen
+        if not self.picture:
+            self._finish(gen, None, done)
+        elif sync:
+            self._finish(gen, render_logo(self.picture, self.width, self.height), done)
+        else:
+            args = (self.picture, self.width, self.height)
+            threading.Thread(target=lambda: GLib.idle_add(
+                self._finish, gen, render_logo(*args), done), daemon=True).start()
+        return False
+
+    def _finish(self, gen, err, done):
+        if gen != self._gen:   # a newer change superseded this one
+            if done:
+                done()
+            return False
+        if err:
+            self.toast("Couldn't draw the picture: %s" % err)
+        try:
+            self._apply()
+            real = os.path.realpath(FETCH_CONFIG)   # keep a symlinked config a symlink
+            d = os.path.dirname(real)
+            os.makedirs(d, exist_ok=True)
+            bak = real + ".bak"
+            if os.path.exists(real) and not os.path.exists(bak):
+                shutil.copyfile(real, bak)
+            tmp = real + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.cfg, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, real)
+            os.makedirs(os.path.dirname(FETCH_STATE), exist_ok=True)
+            with open(FETCH_STATE, "w") as f:
+                json.dump({"picture": self.picture, "width": self.width,
+                           "height": self.height}, f, indent=2)
+        except OSError as e:
+            self.toast("Couldn't save fastfetch config: %s" % e)
+        if done:
+            done()
+        return False
+
+    def flush(self):
+        """Writes a pending (debounced) change now."""
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._write(sync=True)
+
+
+def build_fetch(store):
+    fs = FetchStore(store.toast)
+    store.fetch = fs   # so the window can flush it on close
+    page = Adw.PreferencesPage()
+    if fs.error:
+        banner = Adw.PreferencesGroup()
+        row = Adw.ActionRow(title="Can't read the fastfetch config",
+                            subtitle=GLib.markup_escape_text("%s: %s. Read-only, nothing will be written."
+                                                             % (FETCH_CONFIG, fs.error)))
+        row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+        banner.add(row)
+        page.add(banner)
+        return page
+
+    if not have_chafa():
+        banner = Adw.PreferencesGroup()
+        row = Adw.ActionRow(title="Install chafa to show pictures",
+                            subtitle="sudo pacman -S chafa")
+        row.add_prefix(Gtk.Image(icon_name="dialog-warning-symbolic"))
+        row.set_subtitle_selectable(True)
+        banner.add(row)
+        page.add(banner)
+
+    g = Adw.PreferencesGroup(title="Picture", description="Shown as block characters next to the "
+                                                          "system info (the terminal has no image protocol)")
+    page.add(g)
+    prow = Adw.ActionRow()
+    thumb = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True, valign=Gtk.Align.CENTER)
+    thumb.set_size_request(64, 64)
+    thumb.set_overflow(Gtk.Overflow.HIDDEN)
+    thumb.add_css_class("card")
+    prow.add_prefix(thumb)
+    choose = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+    remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+    prow.add_suffix(choose)
+    prow.add_suffix(remove)
+    g.add(prow)
+
+    def show_picture():
+        if fs.picture:
+            prow.set_title("Picture")
+            prow.set_subtitle(GLib.markup_escape_text(os.path.basename(fs.picture)))
+            thumb.set_filename(fs.picture)
+        else:
+            prow.set_title("Default logo")
+            prow.set_subtitle("No picture chosen")
+            thumb.set_paintable(None)
+        thumb.set_visible(bool(fs.picture))
+        remove.set_sensitive(bool(fs.picture))
+        width.set_sensitive(bool(fs.picture))
+        height.set_sensitive(bool(fs.picture))
+
+    def on_choose(*_):
+        dlg = Gtk.FileDialog(title="Choose a picture")
+        f = Gtk.FileFilter()
+        f.set_name("Images")
+        f.add_mime_type("image/*")
+        flt = Gio.ListStore.new(Gtk.FileFilter)
+        flt.append(f)
+        dlg.set_filters(flt)
+        dlg.open(choose.get_root(), None, done)
+
+    def done(dlg, res):
+        try:
+            path = dlg.open_finish(res).get_path()
+        except GLib.Error:
+            return
+        if path:
+            fs.picture = path
+            show_picture()
+            fs.changed()
+
+    def on_remove(*_):
+        fs.picture = ""
+        show_picture()
+        fs.changed()
+    choose.connect("clicked", on_choose)
+    remove.connect("clicked", on_remove)
+
+    def num_row(title, lo, hi, val, attr, subtitle=None):
+        row = Adw.SpinRow.new_with_range(lo, hi, 1)
+        row.set_title(title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.set_value(val)
+
+        def changed(r, _p):
+            setattr(fs, attr, int(r.get_value()))
+            fs.changed()
+        row.connect("notify::value", changed)
+        g.add(row)
+        return row
+    width = num_row("Width", 10, 80, fs.width, "width", "columns")
+    height = num_row("Height", 0, 40, fs.height, "height", "rows; 0 = keep the aspect ratio")
+    show_picture()
+
+    g = Adw.PreferencesGroup(title="Layout")
+    page.add(g)
+    sides = [v for v, _ in FETCH_SIDES]
+    side = Adw.ComboRow(title="Picture side", model=Gtk.StringList.new([l for _, l in FETCH_SIDES]))
+    side.set_selected(sides.index(fs.side))
+
+    def side_changed(r, _p):
+        fs.side = sides[r.get_selected()]
+        fs.changed()
+    side.connect("notify::selected", side_changed)
+    g.add(side)
+    pal = Adw.SwitchRow(title="Show color palette")
+    pal.set_active(fs.colors)
+
+    def pal_changed(r, _p):
+        fs.colors = r.get_active()
+        fs.changed()
+    pal.connect("notify::active", pal_changed)
+    g.add(pal)
+
+    g = Adw.PreferencesGroup(title="Preview")
+    page.add(g)
+    exp = Adw.ExpanderRow(title="Preview", subtitle="Runs fastfetch with this config")
+    run = Gtk.Button(label="Run", valign=Gtk.Align.CENTER)
+    exp.add_suffix(run)
+    view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                        top_margin=8, bottom_margin=8, left_margin=12, right_margin=12)
+    view.set_wrap_mode(Gtk.WrapMode.NONE)
+    scroll = Gtk.ScrolledWindow(child=view, min_content_height=320,
+                                hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+    exp.add_row(scroll)
+    g.add(exp)
+    state = {"token": 0}
+
+    def on_run(*_):
+        if fs._timer:  # write pending changes first
+            GLib.source_remove(fs._timer)
+            run.set_sensitive(False)
+            fs._write(done=lambda: on_run())
+            return
+        state["token"] += 1
+        token = state["token"]
+        run.set_sensitive(False)
+        view.get_buffer().set_text("Running fastfetch…")
+        exp.set_expanded(True)
+
+        def work():
+            try:
+                r = subprocess.run(["fastfetch", "-c", FETCH_CONFIG, "--pipe", "false"],
+                                   capture_output=True, text=True, timeout=20)
+                text = r.stdout + (("\n" + r.stderr) if r.stderr.strip() else "")
+            except (OSError, subprocess.SubprocessError) as e:
+                text = "Couldn't run fastfetch: %s" % e
+            GLib.idle_add(show, token, ANSI_RE.sub("", text).rstrip())
+        threading.Thread(target=work, daemon=True).start()
+
+    def show(token, text):
+        if token == state["token"]:
+            view.get_buffer().set_text(text)
+            run.set_sensitive(True)
+    run.connect("clicked", on_run)
+    return page
+
+
+def parse_keys():
+    """[(combo, description)] from config_keys.h comments."""
+    import re
+    out = []
+    try:
+        with open(KEYS_FILE) as f:
+            for line in f:
+                m = re.search(r"^\s*\{.*\}\s*,\s*/\*\s*(.+?)\s*\*/", line)
+                if not m:
+                    continue
+                text = m.group(1)
+                combo, sep, desc = text.partition(": ")
+                if sep and len(combo) < 40:
+                    out.append((combo, desc))
+    except OSError:
+        pass
+    return out
+
+
+def build_keys(store):
+    page = Adw.PreferencesPage()
+    keys = parse_keys()
+    g = Adw.PreferencesGroup(title="Keyboard shortcuts",
+                             description="From %s — edit that file and run make to change them"
+                             % KEYS_FILE.replace(HOME, "~"))
+    search = Gtk.SearchEntry(placeholder_text="Search shortcuts", margin_bottom=8)
+    g.add(search)
+    rows = []
+    lst = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+    lst.add_css_class("boxed-list")
+    for combo, desc in keys:
+        row = Adw.ActionRow(title=desc[:1].upper() + desc[1:])
+        lbl = Gtk.Label(label=combo, valign=Gtk.Align.CENTER)
+        lbl.add_css_class("dim-label")
+        lbl.add_css_class("monospace")
+        row.add_suffix(lbl)
+        row.text = (combo + " " + desc).lower()
+        rows.append(row)
+        lst.append(row)
+    if not keys:
+        lst.append(Adw.ActionRow(title="No shortcuts found in " + KEYS_FILE))
+    lst.set_filter_func(lambda r: not getattr(r, "text", None)
+                        or search.get_text().lower() in r.text)
+    search.connect("search-changed", lambda *_: lst.invalidate_filter())
+    g.add(lst)
+    page.add(g)
+    return page
+
+
+SETTING_PAGES = [
+    ("bar", "Bar", "view-continuous-symbolic", build_bar),
+    ("windows", "Windows", "view-grid-symbolic", build_windows),
+    ("motion", "Motion", "media-playback-start-symbolic", build_motion),
+    ("keys", "Keys", "input-keyboard-symbolic", build_keys),
+    ("fetch", "Fetch", "utilities-terminal-symbolic", build_fetch),
+]
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.penumbra.Settings",
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    start_page = None
+
+    def do_activate(self):
+        win = self.props.active_window or ThemeWindow(self)
+        if self.start_page:
+            win.pages.set_visible_child_name(self.start_page)
+        win.present()
+
+
+if __name__ == "__main__":
+    # `penumbra-settings bar` opens on that tab (theme, bar, windows, motion, keys, fetch)
+    app = App()
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        app.start_page = sys.argv[1]
+    sys.exit(app.run(sys.argv[:1]))

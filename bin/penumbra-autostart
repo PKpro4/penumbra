@@ -1,0 +1,17 @@
+#!/bin/sh
+# penumbra-autostart — run after penumbra's Wayland socket exists.
+#
+# XWayland is started by penumbra before the startup command, but its X server
+# may need a moment to accept connections. Wait for it, then apply the pywal
+# palette to X11 clients (st, xterm, …) and the rest of the desktop.
+i=0
+while [ "$i" -lt 20 ]; do
+	if [ -n "${DISPLAY:-}" ] && timeout 1 xrdb -query >/dev/null 2>&1; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.2
+done
+
+[ -x "$HOME/.local/bin/wal-system" ] && \
+	"$HOME/.local/bin/wal-system" >/dev/null 2>&1 || true

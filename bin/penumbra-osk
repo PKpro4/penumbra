@@ -1,0 +1,43 @@
+#!/bin/sh
+# penumbra-osk — the on-screen keyboard for penumbra: wvkbd in the pywal palette.
+#
+# penumbra starts this the first time a keyboard is needed, then hides and
+# shows it with SIGUSR1 / SIGUSR2. Colors come from ~/.cache/wal/colors.sh,
+# so the keyboard follows `wal-penumbra <image>` (restart it with
+# `pkill wvkbd` to pick up a new palette; penumbra restarts it when needed).
+
+kbd=wvkbd-mobintl
+command -v "$kbd" >/dev/null 2>&1 || kbd=wvkbd
+if ! command -v "$kbd" >/dev/null 2>&1; then
+	echo "penumbra-osk: wvkbd is not installed" >&2
+	exit 1
+fi
+
+# shellcheck disable=SC1091
+[ -r "$HOME/.cache/wal/colors.sh" ] && . "$HOME/.cache/wal/colors.sh"
+bg=$(printf %s "${background:-#241b12}" | tr -d '#')
+fg=$(printf %s "${foreground:-#c8c6c3}" | tr -d '#')
+ac=$(printf %s "${color4:-#baa688}" | tr -d '#')
+
+# mix A B P: P percent of the way from color A to color B
+mix() {
+	a=$1 b=$2 p=$3 out=""
+	for i in 1 3 5; do
+		x=$(printf %d "0x$(printf %s "$a" | cut -c"$i-$((i + 1))")")
+		y=$(printf %d "0x$(printf %s "$b" | cut -c"$i-$((i + 1))")")
+		out="$out$(printf %02x $(((x * (100 - p) + y * p) / 100)))"
+	done
+	printf %s "$out"
+}
+
+key=$(mix "$bg" "$fg" 12)      # letter keys: a bit lighter than the board
+special=$(mix "$bg" "$fg" 5)   # shift, backspace, ...: between board and keys
+
+set -- --bg "$bg" --fg "$key" --fg-sp "$special" \
+	--press "$ac" --press-sp "$ac" \
+	--text "$fg" --text-sp "$(mix "$fg" "$bg" 25)" \
+	--fn "monospace 15" -H 420 -L 300 "$@"
+# rounded keys on wvkbd versions that have them
+"$kbd" --help 2>&1 | grep -q -- '-R ' && set -- "$@" -R 4
+
+exec "$kbd" "$@"

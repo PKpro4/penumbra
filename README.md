@@ -1,9 +1,16 @@
-# lilith
+# penumbra
 
-a wlroots-based wayland compositor. no tiling layout, no rules engine — you
-get an endless canvas and windows just float on top of it wherever you drop
-them. the canvas itself can be panned and zoomed, so you can spread stuff out
-across a huge desktop and zoom out to look at it all, like a whiteboard.
+*a personal fork of [lilith](https://github.com/ohto121/lilith) by ohto121, renamed.*
+
+a wlroots-based wayland compositor. you get an endless canvas and windows float
+on top of it wherever you drop them (or tile them per tag when you want). the
+canvas can be panned and zoomed, so you can spread stuff out across a huge
+desktop and zoom out to look at it all, like a whiteboard. it renders through
+[scenefx](https://github.com/wlrfx/scenefx).
+
+this fork adds a live settings app, a pywal-themed bar, orbit and globe
+overview modes, several tiling layouts, pen/touch support and a lot of
+animation options. everything is optional and changes live.
 
 screenshots of it in daily use are over in the dotfiles of
 [ceapeapea](https://github.com/ceapeapea/lilith-dotfiles), who also rices it
@@ -36,27 +43,63 @@ and contributes fixes back here.
   graphics tablet support (pen maps to the window under it), and XWayland for
   the occasional non-wayland thing
 
+## added in this fork
+
+- **settings app** (`penumbra-settings`): theme, bar, windows, motion, keys and
+  fastfetch tabs. almost every option changes live through
+  `~/.config/penumbra/settings`, no rebuild
+- **globe mode** (super+g): all windows live inside a small animated eye — the
+  focused window is the pupil, the rest circle it in rings; the eye follows the
+  pointer and blinks. super+i inspects a window at full size. a big
+  "inside a globe" style with a wireframe and vignette is a setting away
+- **orbit mode** (super+shift+o): the focused window is the sun, the others
+  orbit it; super+shift+s tilts the ring into 3D
+- **tiling layouts** per tag (super+t to tile, super+ctrl+t to cycle): dwindle,
+  master, centered, columns, grid, monocle
+- **focus border** with a thin outline on the other windows, a focus pop, and
+  floating windows that slide apart so you can see where one ends
+- **animation styles**: window open/close styles, fullscreen grow, urgent
+  wiggle, tag-switch styles, a global speed slider, and an idle-redraw guard
+  so nothing is drawn when nothing changes
+- **parallax**: the wallpaper drifts with panning, zoom and the pointer, plus
+  a faint drifting dot layer
+- bar extras: distro logo, battery with icon, wifi/bluetooth, sliders
+- pen (Wacom) and touch support, on-screen keyboard button, fingerprint
+  unlock for the lock screen (`fingerprint/`), a greetd greeter (`greeter/`)
+- `eclipse`: a braille terminal screensaver (orrery with eclipses, an eye, a
+  globe, a tunnel) in your pywal colors
+
 ## building
 
-arch/artix package names, adjust for your distro:
+arch/artix package names, adjust for your distro (scenefx 0.4 is not packaged
+everywhere — build it from the scenefx repo into `~/.local`, `config.mk` looks
+there):
 
 ```
 base-devel wlroots0.19 libinput libxkbcommon libdrm fcft pixman
 xorg-server-xwayland xcb-util-wm
 ```
 
+the helper scripts in `bin/` (session launcher, settings app, pywal glue,
+lock screen, `eclipse`) want python with GTK4/libadwaita and numpy, plus
+`pywal16`, `grim`, `wtype` and `foot`:
+
+```
+install -m755 bin/* ~/.local/bin/
+```
+
 then:
 
 ```
-git clone https://github.com/ohto121/lilith
-cd lilith
+git clone https://github.com/PKpro4/penumbra
+cd penumbra
 make
 sudo make install    # binary ends up in /usr/local/bin
-lilith               # from a tty, not from inside another compositor
+penumbra               # from a tty, not from inside another compositor
 ```
 
 works from a tty; if you use a display manager that reads wayland-sessions it
-should be able to start lilith directly.
+should be able to start penumbra directly.
 
 ## config
 
@@ -76,6 +119,35 @@ doesn't draw a wallpaper itself, it leaves it to whatever you run (swaybg or
 anything else). set `wallpaper_path` in `config_appearance.h` if you'd rather
 have an image that follows the canvas zoom.
 
+### pywal16 palette
+
+The colors in `config_appearance.h` and `config_bar.h` come from a pywal16
+palette. `wal_colors.h` is generated into the source tree and is gitignored, so
+generate it before the first build:
+
+```
+wal -i ~/Downloads/wey.jpg -n      # dark palette -> ~/.cache/wal/penumbra-colors.h
+cp ~/.cache/wal/penumbra-colors.h wal_colors.h
+make
+```
+
+The `wal-penumbra` helper does that, rebuilds, updates `wallpaper_path`, and
+recolors GTK, X resources, btop and the rest of the desktop:
+
+```
+wal-penumbra ~/Downloads/wey.jpg
+```
+
+It generates the dark palette by default. Use `WAL_LIGHT=1 wal-penumbra ...` if
+you ever want the light variant instead. Restart penumbra after a palette change to
+pick up the new compiled colors.
+
+Start the compositor through `penumbra-session` rather than bare `penumbra`: it
+merges the pywal X resources into XWayland, so `st` (and other X11 apps) get the
+palette at startup instead of falling back to their compiled colors. Quit any
+running session first (`Super+Shift+Q`); the helper refuses to start a nested
+compositor.
+
 ## some keys (see config_keys.h for the full list)
 
 - win+q terminal, win+c close, win+f fullscreen, win+shift+q quit
@@ -84,11 +156,18 @@ have an image that follows the canvas zoom.
 - win+left-drag on a window moves it, win+right-drag resizes it, scroll zooms
 - win+w,a,s,d focus by direction, win+shift+arrows pan the canvas
 - win+b hides the bar, win+ctrl+b cycles which edge it's on
+- win+g globe/eye mode, win+i inspect, win+shift+o orbit, win+shift+s orbit 3D
+- win+t tiling on/off, win+ctrl+t next layout, win+ctrl+h / l resize the split
+- win+alt+o rotates the screen, win+l locks it
 
 ## credits
 
-lilith is mine (ohto121), built on top of dwl, sway and wlroots — the
-LICENSE* files list who did what in the parts that come from other projects.
+penumbra is a fork of [lilith](https://github.com/ohto121/lilith) by ohto121,
+which is built on top of dwl, sway and wlroots — the LICENSE* files list who did
+what in the parts that come from other projects. the infinite-canvas compositor
+itself is ohto121's work; the additions listed above are this fork's. the orbit
+idea is inspired by [progressive](https://github.com/nszmak35/progressive)
+(reimplemented, no code copied). GPLv3, like the upstream.
 
 the rice (pywal colors, session scripts, the bar setup, screenshots) is
 maintained by [ceapeapea](https://github.com/ceapeapea), who is also the
