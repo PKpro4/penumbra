@@ -43,6 +43,9 @@ and contributes fixes back here.
   graphics tablet support (pen maps to the window under it), and XWayland for
   the occasional non-wayland thing
 
+![tiled windows with thin outlines](docs/tiled.png)
+![globe mode, the eye](docs/eye.png)
+
 ## added in this fork
 
 - **settings app** (`penumbra-settings`): theme, bar, windows, motion, keys and
@@ -68,6 +71,9 @@ and contributes fixes back here.
   unlock for the lock screen (`fingerprint/`), a greetd greeter (`greeter/`)
 - `eclipse`: a braille terminal screensaver (orrery with eclipses, an eye, a
   globe, a tunnel) in your pywal colors
+
+![eclipse orrery](docs/eclipse-orrery.png)
+![eclipse eye](docs/eclipse-eye.png)
 
 ## building
 
