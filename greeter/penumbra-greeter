@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""penumbra-greeter — a greetd login screen in penumbra's look.
+
+Runs fullscreen under cage (see greeter/install.sh). Shows the wallpaper
+blurred, a big clock, a login card and a bar like penumbra's at the bottom,
+in the colors penumbra-theme last applied (it syncs them to
+/var/lib/penumbra-greeter). Fully usable by touch: it has its own on-screen
+keyboard, since cage has no room for wvkbd.
+
+Without $GREETD_SOCK it runs in demo mode (any password works and the
+session command is only printed), which is handy for trying it out:
+    penumbra-greeter --demo
+"""
+
+import configparser
+import glob
+import json
+import os
+import pwd
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+DATA = os.environ.get("PENUMBRA_GREETER_DATA", "/var/lib/penumbra-greeter")
+SESSION_DIRS = ["/usr/local/share/wayland-sessions", "/usr/share/wayland-sessions"]
+DEFAULT_COLORS = {
+    "background": "#241b12", "foreground": "#c8c6c3", "accent": "#baa688",
+    "accent2": "#baa27c", "urgent": "#aa926e", "dim": "#746a5f",
+}
+# penumbra: prefer the user's own launcher (palette sync, autostart) when there
+PENUMBRA_CMD = ('if [ -x "$HOME/.local/bin/penumbra-session" ]; then '
+              'exec "$HOME/.local/bin/penumbra-session"; else exec penumbra; fi')
+ROMAN = ["I", "II", "III", "IV"]
+KEYROWS = {
+    "abc": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+    "ABC": ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
+    "123": ["1234567890", "-/:;()&@\"", ".,?!'#%*+="],
+}
+
+
+# ---------------------------------------------------------------- greetd IPC
+class Greetd:
+    """Minimal greetd client: 4-byte native length + JSON, both directions."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("greetd closed the connection")
+            buf += chunk
+        return buf
+
+    def call(self, req):
+        data = json.dumps(req).encode()
+        self.sock.sendall(struct.pack("=I", len(data)) + data)
+        (n,) = struct.unpack("=I", self._recv_exact(4))
+        return json.loads(self._recv_exact(n))
+
+
+class DemoGreetd:
+    def call(self, req):
+        t = req["type"]
+        if t == "create_session":
+            return {"type": "auth_message", "auth_message_type": "secret",
+                    "auth_message": "Password:"}
+        if t == "post_auth_message_response":
+            if req.get("response") == "wrong":
+                return {"type": "error", "error_type": "auth_error",
+                        "description": "demo: 'wrong' is the wrong password"}
+            return {"type": "success"}
+        if t == "start_session":
+            print("demo: would start", req["cmd"], req.get("env"))
+            return {"type": "success"}
+        return {"type": "success"}
+
+
+# ------------------------------------------------------------------- helpers
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def users():
+    out = []
+    for p in pwd.getpwall():
+        if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false")):
+            name = (p.pw_gecos or "").split(",")[0] or p.pw_name
+            out.append((p.pw_name, name))
+    return out or [(os.environ.get("USER", "user"), os.environ.get("USER", "user"))]
+
+
+def sessions():
+    seen, out = set(), []
+    for d in SESSION_DIRS:
+        for f in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+            key = os.path.basename(f)
+            if key in seen:
+                continue
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(f)
+                e = cp["Desktop Entry"]
+                if e.get("Hidden", "false").lower() == "true" or e.get("NoDisplay", "false").lower() == "true":
+                    continue
+                name, cmd = e.get("Name", key[:-8]), e.get("Exec", "").strip()
+            except (configparser.Error, KeyError):
+                continue
+            if not cmd:
+                continue
+            seen.add(key)
+            desk = e.get("DesktopNames", key[:-8]).split(";")[0] or key[:-8]
+            if os.path.basename(cmd.split()[0]) == "penumbra":
+                cmd = PENUMBRA_CMD
+            out.append({"id": key, "name": name, "cmd": cmd, "desktop": desk})
+    out.sort(key=lambda s: (s["id"] != "penumbra.desktop", s["name"].lower()))
+    return out or [{"id": "penumbra.desktop", "name": "Penumbra", "cmd": PENUMBRA_CMD, "desktop": "penumbra"}]
+
+
+def battery():
+    for b in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        try:
+            with open(b + "/capacity") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def css_for(c):
+    bg, fg, ac, dim = c["background"], c["foreground"], c["accent"], c["dim"]
+    return f"""
+window, .root {{ background: {bg}; color: {fg}; font-family: monospace; }}
+.bgpic {{ filter: blur(28px) brightness(0.62) saturate(1.1); }}
+.shade {{ background: linear-gradient(to bottom, alpha({bg},0.05), alpha({bg},0.55)); }}
+.clock {{ font-size: 112px; font-weight: 300; letter-spacing: 4px; color: {fg}; }}
+.date {{ font-size: 20px; color: alpha({fg},0.8); letter-spacing: 2px; }}
+.card {{ background: alpha({bg},0.72); border-radius: 22px; padding: 30px 34px;
+        box-shadow: 0 18px 50px alpha(black,0.35); border: 1px solid alpha({fg},0.08); }}
+.avatar {{ background: {ac}; color: {bg}; border-radius: 999px; font-size: 40px;
+          font-weight: bold; min-width: 96px; min-height: 96px; }}
+.username {{ font-size: 22px; }}
+entry, passwordentry {{ background: alpha({fg},0.08); color: {fg}; border-radius: 12px;
+         min-height: 48px; font-size: 18px; padding: 0 14px; border: 1px solid alpha({fg},0.1);
+         caret-color: {ac}; box-shadow: none; outline: none; }}
+passwordentry:focus-within {{ border-color: {ac}; }}
+button {{ background: alpha({fg},0.08); color: {fg}; border-radius: 12px; border: none;
+         box-shadow: none; min-height: 44px; min-width: 44px; padding: 0 12px; }}
+button:hover {{ background: alpha({fg},0.16); }}
+button:active {{ background: alpha({ac},0.45); }}
+button.go {{ background: {ac}; color: {bg}; font-weight: bold; }}
+button.go:hover {{ background: shade({ac},1.08); }}
+button.flatbar {{ background: none; min-height: 30px; border-radius: 0; padding: 0 10px; font-weight: normal; }}
+.bar dropdown > button {{ background: none; font-weight: normal; min-height: 30px; border-radius: 0; }}
+button.flatbar:hover {{ background: alpha({fg},0.12); }}
+.error {{ color: {c['urgent']}; }}
+.hint {{ color: alpha({fg},0.55); font-size: 13px; }}
+.bar {{ background: {bg}; min-height: 30px; }}
+.tag {{ padding: 0 9px; }}
+.tag.sel {{ background: {fg}; color: {bg}; }}
+.barfg {{ padding: 0 10px; }}
+.bardim {{ color: {dim}; padding: 0 10px; }}
+dropdown > button {{ min-height: 36px; }}
+popover > contents {{ background: {bg}; color: {fg}; border-radius: 12px; }}
+.osk {{ background: alpha({bg},0.92); padding: 10px; border-top: 1px solid alpha({fg},0.1); }}
+.osk button {{ min-height: 54px; min-width: 54px; font-size: 20px; }}
+.osk button.wide {{ min-width: 100px; }}
+.shake {{ animation: shake 0.42s ease-in-out; }}
+@keyframes shake {{
+  0% {{ margin-left: 0; margin-right: 0; }}
+  20% {{ margin-left: 24px; margin-right: 0; }}
+  40% {{ margin-left: 0; margin-right: 24px; }}
+  60% {{ margin-left: 16px; margin-right: 0; }}
+  80% {{ margin-left: 0; margin-right: 8px; }}
+  100% {{ margin-left: 0; margin-right: 0; }}
+}}
+"""
+
+
+# ---------------------------------------------------------------------- UI
+class Greeter(Gtk.ApplicationWindow):
+    def __init__(self, app, ipc, demo):
+        super().__init__(application=app, title="penumbra-greeter")
+        self.ipc, self.demo = ipc, demo
+        self.colors = {**DEFAULT_COLORS, **read_json(os.path.join(DATA, "colors.json"), {})}
+        self.state = read_json(os.path.join(DATA, "state.json"), {})
+        self.users = users()
+        self.sessions = sessions()
+        self.busy = False
+
+        prov = Gtk.CssProvider()
+        prov.load_from_string(css_for(self.colors))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10)
+
+        root = Gtk.Overlay()
+        root.add_css_class("root")
+        self.set_child(root)
+
+        # background: wallpaper, blurred and darkened
+        wp = os.path.join(DATA, "wallpaper")
+        pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        if os.path.exists(wp):
+            pic.set_filename(wp)
+        pic.add_css_class("bgpic")
+        root.set_child(pic)
+        shade = Gtk.Box()
+        shade.add_css_class("shade")
+        root.add_overlay(shade)
+
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.add_overlay(layout)
+
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                         valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER, vexpand=True)
+        layout.append(center)
+        self.clock = Gtk.Label()
+        self.clock.add_css_class("clock")
+        self.date = Gtk.Label()
+        self.date.add_css_class("date")
+        center.append(self.clock)
+        center.append(self.date)
+
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                            halign=Gtk.Align.CENTER, margin_top=36)
+        self.card.add_css_class("card")
+        self.card.set_size_request(380, -1)
+        center.append(self.card)
+
+        self.avatar = Gtk.Label(halign=Gtk.Align.CENTER)
+        self.avatar.add_css_class("avatar")
+        self.card.append(self.avatar)
+
+        names = [n for _, n in self.users]
+        self.user_dd = Gtk.DropDown.new_from_strings(names)
+        self.user_dd.set_halign(Gtk.Align.CENTER)
+        last = self.state.get("user")
+        for i, (u, _) in enumerate(self.users):
+            if u == last:
+                self.user_dd.set_selected(i)
+        self.user_dd.connect("notify::selected", lambda *a: self.update_user())
+        if len(self.users) > 1:
+            self.card.append(self.user_dd)
+        else:
+            lbl = Gtk.Label(label=names[0])
+            lbl.add_css_class("username")
+            self.card.append(lbl)
+
+        row = Gtk.Box(spacing=8)
+        self.pw = Gtk.PasswordEntry(hexpand=True, show_peek_icon=True,
+                                    placeholder_text="password")
+        self.pw.connect("activate", lambda *a: self.login())
+        row.append(self.pw)
+        go = Gtk.Button(icon_name="go-next-symbolic")
+        go.add_css_class("go")
+        go.connect("clicked", lambda *a: self.login())
+        row.append(go)
+        self.card.append(row)
+
+        self.msg = Gtk.Label(wrap=True, max_width_chars=36)
+        self.msg.add_css_class("hint")
+        self.msg.set_text("demo mode — any password but 'wrong' works" if demo else "")
+        self.card.append(self.msg)
+
+        # on-screen keyboard (touch)
+        self.osk = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP,
+                                transition_duration=220)
+        self.osk.set_child(self.build_osk("abc"))
+        # make room for the keyboard: the big clock steps aside while it's open
+        self.osk.connect("notify::reveal-child", lambda r, _p: (
+            self.clock.set_visible(not r.get_reveal_child()),
+            self.date.set_visible(not r.get_reveal_child())))
+        layout.append(self.osk)
+
+        layout.append(self.build_bar())
+
+        self.update_user()
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+        self.pw.grab_focus()
+
+        # first touch anywhere shows the keyboard (tablet mode)
+        tg = Gtk.GestureClick()
+        tg.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        tg.connect("pressed", self.on_any_press)
+        self.add_controller(tg)
+
+    # --- pieces ---
+    def build_bar(self):
+        bar = Gtk.Box()
+        bar.add_css_class("bar")
+        for i, t in enumerate(ROMAN):
+            l = Gtk.Label(label=t)
+            l.add_css_class("tag")
+            if i == 0:
+                l.add_css_class("sel")
+            bar.append(l)
+        hello = Gtk.Label(label="><>  [login]")
+        hello.add_css_class("barfg")
+        bar.append(hello)
+        bar.append(Gtk.Box(hexpand=True))
+
+        self.sess_dd = Gtk.DropDown.new_from_strings([s["name"] for s in self.sessions])
+        last = self.state.get("session")
+        for i, s in enumerate(self.sessions):
+            if s["id"] == last:
+                self.sess_dd.set_selected(i)
+        self.sess_dd.set_valign(Gtk.Align.CENTER)
+        bar.append(self.sess_dd)
+
+        kb = Gtk.Button(label="kbd")
+        kb.add_css_class("flatbar")
+        kb.connect("clicked", lambda *a: self.osk.set_reveal_child(not self.osk.get_reveal_child()))
+        bar.append(kb)
+
+        self.bat = Gtk.Label()
+        self.bat.add_css_class("bardim")
+        bar.append(self.bat)
+
+        for label, cmd in (("reboot", ["systemctl", "reboot"]), ("off", ["systemctl", "poweroff"])):
+            b = Gtk.Button(label=label)
+            b.add_css_class("flatbar")
+            b.connect("clicked", self.on_power, cmd)
+            bar.append(b)
+        self.barclock = Gtk.Label()
+        self.barclock.add_css_class("barfg")
+        bar.append(self.barclock)
+        return bar
+
+    def build_osk(self, layer):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER)
+        box.add_css_class("osk")
+        rows = KEYROWS[layer]
+        for r, keys in enumerate(rows):
+            line = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+            if r == 2:
+                shift = Gtk.Button(label="⇧" if layer != "123" else "abc")
+                shift.add_css_class("wide")
+                shift.connect("clicked", self.on_layer, "ABC" if layer == "abc" else "abc")
+                line.append(shift)
+            for ch in keys:
+                b = Gtk.Button(label=ch)
+                b.connect("clicked", self.on_key, ch)
+                line.append(b)
+            if r == 2:
+                bs = Gtk.Button(icon_name="edit-clear-symbolic")
+                bs.add_css_class("wide")
+                bs.connect("clicked", self.on_backspace)
+                line.append(bs)
+            box.append(line)
+        last = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        num = Gtk.Button(label="123" if layer != "123" else "abc")
+        num.add_css_class("wide")
+        num.connect("clicked", self.on_layer, "123" if layer != "123" else "abc")
+        last.append(num)
+        space = Gtk.Button(label="space")
+        space.set_size_request(360, -1)
+        space.connect("clicked", self.on_key, " ")
+        last.append(space)
+        ent = Gtk.Button(label="login")
+        ent.add_css_class("go")
+        ent.add_css_class("wide")
+        ent.connect("clicked", lambda *a: self.login())
+        last.append(ent)
+        box.append(last)
+        return box
+
+    # --- state ---
+    def update_user(self):
+        name = self.users[self.user_dd.get_selected()][1]
+        self.avatar.set_text(name[:1].upper())
+
+    def tick(self):
+        now = GLib.DateTime.new_now_local()
+        self.clock.set_text(now.format("%H:%M"))
+        self.date.set_text(now.format("%A, %d %B").lower())
+        self.barclock.set_text("penumbra | " + now.format("%H:%M"))
+        b = battery()
+        self.bat.set_text("" if b is None else "bat %d%%" % b)
+        return True
+
+    def show_error(self, text):
+        self.msg.remove_css_class("hint")
+        self.msg.add_css_class("error")
+        self.msg.set_text(text)
+        self.card.remove_css_class("shake")
+        GLib.idle_add(self.card.add_css_class, "shake")
+        GLib.timeout_add(450, lambda: self.card.remove_css_class("shake") or False)
+        self.pw.set_text("")
+        self.pw.grab_focus()
+
+    # --- events ---
+    def on_any_press(self, gesture, n, x, y):
+        dev = gesture.get_current_event_device()
+        if dev and dev.get_source() == Gdk.InputSource.TOUCHSCREEN and not self.osk.get_reveal_child():
+            self.osk.set_reveal_child(True)
+
+    def on_key(self, btn, ch):
+        pos = self.pw.get_position()
+        self.pw.insert_text(ch, pos)
+        self.pw.set_position(pos + len(ch))
+
+    def on_backspace(self, *_):
+        t = self.pw.get_text()
+        if t:
+            self.pw.set_text(t[:-1])
+            self.pw.set_position(-1)
+
+    def on_layer(self, btn, layer):
+        self.osk.set_child(self.build_osk(layer))
+
+    def on_power(self, btn, cmd):
+        if self.demo:
+            print("demo: would run", cmd)
+            return
+        subprocess.Popen(cmd)
+
+    # --- login ---
+    def login(self):
+        if self.busy:
+            return
+        self.busy = True
+        user = self.users[self.user_dd.get_selected()][0]
+        sess = self.sessions[self.sess_dd.get_selected()]
+        pw = self.pw.get_text()
+        self.msg.remove_css_class("error")
+        self.msg.add_css_class("hint")
+        self.msg.set_text("…")
+        threading.Thread(target=self._login_work, args=(user, pw, sess), daemon=True).start()
+
+    def _login_work(self, user, pw, sess):
+        try:
+            r = self.ipc.call({"type": "create_session", "username": user})
+            sent_pw = False
+            while r["type"] == "auth_message":
+                kind = r.get("auth_message_type")
+                if kind == "secret" and not sent_pw:
+                    resp, sent_pw = pw, True
+                elif kind in ("info", "error"):
+                    resp = None
+                else:  # a second secret / visible prompt (e.g. 2FA): not supported
+                    self.ipc.call({"type": "cancel_session"})
+                    GLib.idle_add(self._login_failed, r.get("auth_message", "unsupported prompt"))
+                    return
+                r = self.ipc.call({"type": "post_auth_message_response", "response": resp})
+            if r["type"] == "error":
+                self.ipc.call({"type": "cancel_session"})
+                GLib.idle_add(self._login_failed, r.get("description") or "login failed")
+                return
+            env = ["XDG_SESSION_TYPE=wayland", "XDG_SESSION_DESKTOP=" + sess["desktop"],
+                   "XDG_CURRENT_DESKTOP=" + sess["desktop"]]
+            # greetd joins cmd with spaces into one shell line ("... exec <cmd>"),
+            # so send a single, fully quoted command
+            cmd = "sh -c " + shlex.quote(sess["cmd"])
+            r = self.ipc.call({"type": "start_session", "cmd": [cmd], "env": env})
+            if r["type"] != "success":
+                self.ipc.call({"type": "cancel_session"})
+                GLib.idle_add(self._login_failed, r.get("description") or "couldn't start the session")
+                return
+            self.save_state(user, sess["id"])
+            GLib.idle_add(self.get_application().quit)
+        except (OSError, ValueError, ConnectionError) as e:
+            GLib.idle_add(self._login_failed, str(e))
+
+    def _login_failed(self, text):
+        self.busy = False
+        if "auth" in text.lower() or "password" in text.lower():
+            text = "wrong password"
+        self.show_error(text)
+
+    def save_state(self, user, session):
+        try:
+            tmp = os.path.join(DATA, ".state.tmp")
+            with open(tmp, "w") as f:
+                json.dump({"user": user, "session": session}, f)
+            os.replace(tmp, os.path.join(DATA, "state.json"))
+        except OSError:
+            pass
+
+
+class App(Gtk.Application):
+    def __init__(self, ipc, demo):
+        super().__init__(application_id="io.github.penumbra.Greeter",
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.ipc, self.demo = ipc, demo
+
+    def do_activate(self):
+        win = Greeter(self, self.ipc, self.demo)
+        win.fullscreen()
+        win.present()
+
+
+def main():
+    demo = "--demo" in sys.argv or not os.environ.get("GREETD_SOCK")
+    ipc = DemoGreetd() if demo else Greetd(os.environ["GREETD_SOCK"])
+    return App(ipc, demo).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

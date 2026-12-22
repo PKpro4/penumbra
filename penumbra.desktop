@@ -1,0 +1,5 @@
+[Desktop Entry]
+Name=Penumbra
+Comment=Penumbra Wayland Compositor
+Exec=penumbra
+Type=Application

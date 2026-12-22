@@ -10,6 +10,11 @@
                         ((hex >> 8) & 0xFF) / 255.0f, \
                         (hex & 0xFF) / 255.0f }
 
+/* pywal16 palette. wal_colors.h is generated from ~/.cache/wal/penumbra-colors.h
+ * (see `wal-penumbra <image>`); it provides WAL_* float RGBA macros and WALR_*
+ * raw 0xRRGGBBAA macros used by the config files below. */
+#include "wal_colors.h"
+
 /* Number of tags (workspaces) per monitor. Must match the number of labels
  * in bartags[] (config_bar.h) and the TAGKEYS() bindings (config_keys.h). */
 #define TAGCOUNT (9)
@@ -51,5 +56,5 @@ static const MonitorRule monrules[] = {
 };
 
 /* Key and mouse bindings. Included last because the tables refer to handler
- * functions declared in lilith.c. */
+ * functions declared in penumbra.c. */
 #include "config/config_keys.h"

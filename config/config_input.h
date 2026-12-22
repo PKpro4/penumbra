@@ -3,8 +3,9 @@
  */
 
 /* --- Graphics tablet --- */
-static const int tabletmaptosurface                = 1;  /* 1 = map the tablet to the window under the pen, 0 = map it to the whole layout */
-static const double tablet_area[4] 		   = { 0.4,  0.4,  0.4,   0.4 };  /* used part of the tablet as fractions (0.0 - 1.0) of its surface: { x, y, width, height } */
+static const int tabletmaptosurface                = 0;  /* 1 = map the tablet to the window under the pen (desk tablets), 0 = pen sits 1:1 on its screen (pen displays like the X380) */
+static const double tablet_area[4] 		   = { 0.0,  0.0,  1.0,   1.0 };  /* used part of the tablet as fractions (0.0 - 1.0) of its surface: { x, y, width, height } */
+static const int touchpalmreject                   = 1;  /* 1 = ignore touches while the pen hovers over the screen (your hand while drawing) */
 
 /* --- Keyboard ---
  * XKB keymap. Other fields (.rules, .model, .variant, .options) can be
@@ -38,3 +39,16 @@ static const double accel_speed = 0;  /* pointer speed from -1.0 (slowest) to 1.
 
 /* Tap button mapping: LRM = 1/2/3-finger tap gives left/right/middle, LMR = left/middle/right. */
 static const enum libinput_config_tap_button_map button_map = LIBINPUT_CONFIG_TAP_MAP_LRM;
+
+/* --- Touchscreen --- */
+static const char *touchoutput   = "eDP";  /* touchscreens go to the output whose name starts with this (the built-in panel) unless the kernel names one */
+static const int touchholdms     = 500;  /* long-press on a window this long (ms) to pick it up and move it; 0 = off */
+static const int touchholdslop   = 12;  /* px a finger may wander and still count as holding still */
+static const float touchliftopacity = 0.8f;  /* opacity of a window while it is carried by a finger */
+static const int touchsliderpad  = 14;  /* extra px around bar sliders that still grab a finger */
+
+/* --- Tablet mode, on-screen keyboard and screen rotation --- */
+static const char *const oskcmd[] = { "penumbra-osk", NULL };  /* on-screen keyboard; must hide on SIGUSR1 and show on SIGUSR2, like wvkbd */
+static const int oskmode = 1;  /* a focused text field shows the keyboard: 0 = never (kbd button only), 1 = in tablet mode or after touching the screen (like GNOME), 2 = always */
+static const int autorotate = 1;  /* the built-in panel follows the accelerometer: 0 = never, 1 = only in tablet mode (like GNOME), 2 = always */
+static const char *const rotsensorcmd[] = { "monitor-sensor", "--accel", NULL };  /* orientation source (iio-sensor-proxy) */

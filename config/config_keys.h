@@ -24,12 +24,14 @@
 #define SHCMD(cmd) { .v = (const char*[]){ "/bin/sh", "-c", cmd, NULL } }
 
 /* Commands started by the bindings below (NULL-terminated argv arrays). */
-static const char *termcmd[] = { "foot", NULL };  /* terminal */
-static const char *clockcmd[] ={ "foot", "-a", "clock", "tty-clock", "-sc", "-C", "7", NULL };  /* tty-clock (seconds, centered, color 7) in a terminal with app id "clock" */
+static const char *termcmd[] = { "foot", NULL };  /* terminal (set up to look like st) */
+static const char *clockcmd[] ={ "st", "-a", "clock", "tty-clock", "-sc", "-C", "7", NULL };  /* tty-clock (seconds, centered, color 7) in a terminal with app id "clock" */
 static const char *wlaunch[] = { "wmenu-run", NULL };  /* application launcher */
-static const char *btop[]    = { "foot", "btop", NULL };  /* system monitor in a terminal */
+static const char *btop[]    = { "st", "btop", NULL };  /* system monitor in a terminal */
 static const char *telegram[]= { "Telegram", NULL };  /* Telegram client */
 static const char *browser[] = { "firefox", NULL };  /* web browser */
+static const char *touchlaunchcmd[] = { "penumbra-launch", NULL };  /* launcher for the bar's "apps" button (works by touch) */
+static const char *lockcmd[]  = { "penumbra-lock", NULL };  /* lock screen: password or fingerprint (hyprlock) */
 static const char *volupcmd[]   = { "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+", NULL };  /* volume +5% (capped at 100%) */
 static const char *voldowncmd[] = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-", NULL };  /* volume -5% */
 static const char *volmutecmd[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle", NULL };  /* toggle mute */
@@ -38,17 +40,39 @@ static const char *brdowncmd[]  = { "brightnessctl", "set", "10%-", NULL };  /* 
 
 /* Keyboard bindings. */
 static const Key keys[] = {
-	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_f,		  spawn,	    {.v = browser} },  /* Super+Shift+F: open browser (also bound to togglefullscreen below, which is never reached) */
+	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_f,		  spawn,	    {.v = browser} },  /* Super+Shift+F: open browser */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_t,		  spawn,	    {.v = telegram} },  /* Super+Shift+T: open Telegram */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_b,		  spawn,	    {.v = btop} },  /* Super+Shift+B: open btop */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_d,		  spawn,	    {.v = clockcmd} },  /* Super+Shift+D: open clock */
 	{ MODKEY,                    XKB_KEY_r,           spawn,            {.v = wlaunch} },  /* Super+R: application launcher */
 	{ MODKEY,                    XKB_KEY_z,		  zoomfit,	    {0} },  /* Super+Z: zoom out to fit all windows */
+	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_z,           zoomreset,        {0} },  /* Super+Shift+Z: back to the default zoom (100%) */
 	{ MODKEY,                    XKB_KEY_q,           spawn,            {.v = termcmd} },  /* Super+Q: open terminal */
+	{ MODKEY,                    XKB_KEY_t,           toggletiling,     {0} },  /* Super+T: switch this tag between free canvas and tiling */
+	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_t,           tilecyclelayout,  {0} },  /* Super+Ctrl+T: next tiling layout for this tag (dwindle, master, centered, columns, grid, monocle); Super+Shift+T is the Telegram launcher */
+	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_h,           tilesplitadj,     {.f = -0.05f} },  /* Super+Ctrl+H: shrink the tiling split (master width) by 0.05 */
+	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_l,           tilesplitadj,     {.f = +0.05f} },  /* Super+Ctrl+L: grow the tiling split (master width) by 0.05 */
+	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_space,       toggletilefloat,  {0} },  /* Super+Shift+Space: float the focused window above the tiles / put it back */
+	{ MODKEY,                    XKB_KEY_Return,      tilepromote,      {0} },  /* Super+Return: swap the focused window into the biggest tile */
+	{ MODKEY,                    XKB_KEY_o,           toggleosk,        {0} },  /* Super+O: show/hide the on-screen keyboard */
+	{ MODKEY|ALT_MODKEY,         XKB_KEY_o,           rotatescreen,     {.i = +1} },  /* Super+Alt+O: rotate the screen a quarter turn clockwise (locks auto-rotation; was Super+Shift+O) */
+	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_o,           toggleorbit,      {0} },  /* Super+Shift+O: orbit mode, the focused window in the middle and the others circling it */
+	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_s,           toggleorbit3d,    {0} },  /* Super+Shift+S: tilt the orbit ring into 3D / back to flat (only while orbiting) */
+	{ MODKEY,                    XKB_KEY_p,           toggleorbitrings, {0} },  /* Super+P: show/hide the orbit ring dots (only while orbiting) */
+	{ MODKEY,                    XKB_KEY_bracketright,orbitspeedadj,    {.f = +2.0f} },  /* Super+]: orbit spins 2 deg/s faster */
+	{ MODKEY,                    XKB_KEY_bracketleft, orbitspeedadj,    {.f = -2.0f} },  /* Super+[: orbit spins 2 deg/s slower (negative = reverse) */
+	{ MODKEY,                    XKB_KEY_g,           toggleglobe,      {0} },  /* Super+G: globe mode, all windows on the inside of a big sphere around you */
+	{ MODKEY,                    XKB_KEY_i,           toggleglobeinspect,{0} },  /* Super+I: inspect the focused window in globe mode (Escape / Enter leave; arrows / wheel step to the next window) */
+	{ MODKEY,                    XKB_KEY_Left,        globestep,        {.i = 0} },  /* Super+Left: turn the globe one window to the left (only in globe mode) */
+	{ MODKEY,                    XKB_KEY_Right,       globestep,        {.i = 1} },  /* Super+Right: turn the globe one window to the right */
+	{ MODKEY,                    XKB_KEY_Up,          globestep,        {.i = 2} },  /* Super+Up: tilt the globe view up */
+	{ MODKEY,                    XKB_KEY_Down,        globestep,        {.i = 3} },  /* Super+Down: tilt the globe view down */
+	{ MODKEY,                    XKB_KEY_l,           spawn,            {.v = lockcmd} },  /* Super+L: lock the screen (password or fingerprint) */
+	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_o,           togglerotlock,    {0} },  /* Super+Ctrl+O: lock/unlock auto-rotation */
 	{ MODKEY,                    XKB_KEY_Tab,         focusstackcenter,       {.i = +1} },  /* Super+Tab: focus next window and center the view on it */
 	{ MODKEY,                    XKB_KEY_k,           focusstackcenter,       {.i = -1} },  /* Super+K: focus previous window and center the view on it */
 	{ MODKEY,                    XKB_KEY_c,           killclient,       {0} },  /* Super+C: close focused window */
-	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_f,           togglefullscreen, {0} },  /* Super+Shift+F: toggle fullscreen (shadowed by the browser binding above) */
+	{ MODKEY,                    XKB_KEY_f,           togglefullscreen, {0} },  /* Super+F: toggle fullscreen for the focused window */
 	{ MODKEY,                    XKB_KEY_0,           view,             {.ui = ~0} },  /* Super+0: show all tags */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_parenright,  tag,              {.ui = ~0} },  /* Super+Shift+0: show the focused window on all tags */
 	{ MODKEY,                    XKB_KEY_comma,       focusmon,         {.i = WLR_DIRECTION_LEFT} },  /* Super+,: focus the monitor to the left */

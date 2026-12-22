@@ -294,6 +294,27 @@ client_send_close(Client *c)
 	wlr_xdg_toplevel_send_close(c->surface.xdg->toplevel);
 }
 
+static void
+client_alpha_iter(struct wlr_scene_buffer *b, int sx, int sy, void *data)
+{
+	float *a = data;
+
+	wlr_scene_buffer_set_opacity(b, a[0]);
+	/* only windows that are see-through by the user's opacity blur; the transient
+	 * globe fade (a[1] = the configured alpha alone) must not start a blur pass per window per frame */
+	wlr_scene_buffer_set_backdrop_blur(b, blur && a[1] < 1.0f);
+}
+
+/* Applies c->alpha to every buffer of the window (new subsurfaces too). */
+static inline void
+client_apply_alpha(Client *c)
+{
+	float ba = c->alpha > 0.0f ? c->alpha : 1.0f;
+	float a[2] = { ba * (c->galpha > 0.0 ? (float)c->galpha : 1.0f), ba };
+	if (c->scene_surface)
+		wlr_scene_node_for_each_buffer(&c->scene_surface->node, client_alpha_iter, a);
+}
+
 static inline void
 client_set_border_color(Client *c, const float inner[static 4], const float outer[static 4])
 {
@@ -302,6 +323,9 @@ client_set_border_color(Client *c, const float inner[static 4], const float oute
 		wlr_scene_rect_set_color(c->inner_border[i], inner);
 		wlr_scene_rect_set_color(c->outer_border[i], outer);
 	}
+	/* the focused window is fully opaque, the others fade a little */
+	c->alpha = inner == focused_inner_border_color ? activeopacity : inactiveopacity;
+	client_apply_alpha(c);
 }
 
 static inline void

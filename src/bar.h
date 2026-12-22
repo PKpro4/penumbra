@@ -51,10 +51,33 @@ static char bar_status[512];
 static int bar_status_stdin;
 static struct wl_event_source *bar_stdin_src, *bar_clock_src, *bar_sys_src, *bar_kick_src;
 static Monitor *bar_hover;
+static void bar_mon_txt(Monitor *m, int type, char *buf, size_t n);
+static int bar_u(Monitor *m, double cx, double cy);
+
+/* sliders (volume = 0, brightness = 1) */
+static int bar_vol_pct = -1, bar_vol_muted, bar_bri_pct = -1;
+static uint64_t bar_sl_hold[2];  /* ignore polled values until this time (ms) after a slider change */
+static int bar_sl_last[2] = { -1, -1 };  /* last value sent to the set command */
+static int bar_sl_active = -1;  /* slider being dragged, -1 = none */
+static Monitor *bar_sl_mon;
+
+/* async status commands (wifi = 0, bluetooth = 1) */
+typedef struct {
+	int fd;
+	pid_t pid;
+	struct wl_event_source *src;
+	char buf[2048];
+	size_t len;
+} BarCmd;
+static BarCmd bar_cmds[2] = { { .fd = -1 }, { .fd = -1 } };
+static struct wl_event_source *bar_net_src;
 
 static char bar_modtxt[BarModCount][BAR_TXT];
 static int bar_modsch[BarModCount];
 static int bar_modused[BarModCount];
+/* runtime module order: starts as barorder[] from the config, the live
+ * settings file (src/settings.h) can replace it */
+static int bar_order[BAR_MAXSLOTS], bar_ordern = -1;
 static int bar_bat_ok, bar_bl_ok, bar_temp_ok;
 static char bar_batcap[320], bar_batstat[320], bar_blcur[320], bar_temppath[320];
 static long bar_blmax;
@@ -618,7 +641,7 @@ bar_tags_state(BarCtx *k, const int *px)
 	if (ts != m->bar_prevtags) {
 		m->bar_prevtags = ts;
 		m->bar_anim_on = 0;
-		if (baranimtag && baranimdur > 0.0) {
+		if (baranimtag && adur(baranimdur) > 0.0) {
 			if (baranimstyle == BarAnimSlide) {
 				if (slide && m->bar_pill_ok) {
 					m->bar_pill_fx = m->bar_pill_x;
@@ -634,7 +657,7 @@ bar_tags_state(BarCtx *k, const int *px)
 		}
 	}
 	if (m->bar_anim_on) {
-		t = (double)(now - m->bar_anim_ms) / (baranimdur * 1000.0);
+		t = aprog(m->bar_anim_ms, baranimdur);
 		if (t >= 1.0) {
 			m->bar_anim_on = 0;
 			e = 1.0;
@@ -846,6 +869,43 @@ bar_draw_text(BarCtx *k, int start, int len, const char *txt, int sch)
 	}
 }
 
+static int
+bar_has_slider(int type)
+{
+	return barslider && (type == BarModVolume || type == BarModBrightness);
+}
+
+/* Draws the slider of a volume/brightness module after its text and records
+ * where it is, so clicks/touches can find it. */
+static void
+bar_draw_slider(BarCtx *k, int start, int len, int type)
+{
+	Monitor *m = k->m;
+	int which = type == BarModBrightness, pct, x, y, w, h, fw, kh;
+	int tx, ty, tw, th;
+
+	pct = which ? bar_bri_pct : bar_vol_pct;
+	bar_tile(k, start, len, k->cs, k->ct, &tx, &ty, &tw, &th);
+	w = barsliderw;
+	x = tx + tw - bar_lrpad / 2 - w;
+	h = bar_imax(1, barsliderh);
+	y = ty + (th - h) / 2;
+	m->bar_mx[which] = start;
+	m->bar_mw[which] = len;
+	m->bar_slx[which] = start + (x - tx);
+	m->bar_slw[which] = w;
+	bar_rect(k->img, x, y, w, h, barcolors[SchemeSlider][1]);
+	if (pct < 0)
+		return;
+	fw = w * bar_imin(pct, 100) / 100;
+	if (fw > 0)
+		bar_rect(k->img, x, y, fw, h,
+				(!which && bar_vol_muted) ? barcolors[SchemeMuted][0] : barcolors[SchemeSlider][0]);
+	kh = bar_imin(th - 2, h + 2 * barsliderknob);
+	bar_rect(k->img, x + bar_imax(0, bar_imin(fw - 2, w - 4)), ty + (th - kh) / 2, 4, kh,
+			barcolors[SchemeSlider][0]);
+}
+
 static void
 bar_draw(Monitor *m)
 {
@@ -857,6 +917,7 @@ bar_draw(Monitor *m)
 	int horiz, up, rot, L, T, Sw, Sh, b, ms, me, i, j, n;
 	int ns = 0, nflex = 0, fixed = 0, flexspace, pos, nvis = 0, fi = 0;
 	int showmods, showstatus, nl = 1, fh, sepw;
+	char mtxt[2][BAR_TXT];
 
 	if (!bar_font || !m->bar_scene || !m->bar_vis || m->bar_area.width <= 0)
 		return;
@@ -897,6 +958,12 @@ bar_draw(Monitor *m)
 	memset(m->bar_tagx, 0, sizeof(m->bar_tagx));
 	memset(m->bar_tagw, 0, sizeof(m->bar_tagw));
 	m->bar_statusx = m->bar_statusw = 0;
+	memset(m->bar_slx, 0, sizeof(m->bar_slx));
+	memset(m->bar_slw, 0, sizeof(m->bar_slw));
+	memset(m->bar_mx, 0, sizeof(m->bar_mx));
+	memset(m->bar_mw, 0, sizeof(m->bar_mw));
+	memset(m->bar_btnx, 0, sizeof(m->bar_btnx));
+	memset(m->bar_btnw, 0, sizeof(m->bar_btnw));
 
 	if (b > 0)
 		bar_rect(img, 0, 0, Sw, Sh, barcolors[SchemeBorder][1]);
@@ -905,7 +972,7 @@ bar_draw(Monitor *m)
 	for (i = 0; i < TAGCOUNT; i++) {
 		uint32_t bit = 1u << i;
 		k.tl[i] = 0;
-		if (bartaghideempty && !((k.occ | k.tagset | k.urg) & bit))
+		if (bartaghideempty && i >= bartagalwaysshow && !((k.occ | k.tagset | k.urg) & bit))
 			continue;
 		k.tl[i] = bar_taglen(m, i);
 		nvis++;
@@ -916,11 +983,9 @@ bar_draw(Monitor *m)
 	if (showstatus && up)
 		nl = bar_lines(bar_status);
 
-	n = (int)LENGTH(barorder);
-	if (n > BAR_MAXSLOTS)
-		n = BAR_MAXSLOTS;
+	n = bar_ordern;
 	for (j = 0; j < n; j++) {
-		int type = barorder[j], len = 0, flex = 0;
+		int type = bar_order[j], len = 0, flex = 0;
 
 		switch (type) {
 		case BarModTags:
@@ -940,12 +1005,22 @@ bar_draw(Monitor *m)
 		case BarModSpacer:
 			flex = 1;
 			break;
+		case BarModTitle:
+		case BarModCanvas:
+			bar_mon_txt(m, type, mtxt[type - BarModTitle], BAR_TXT);
+			if (!mtxt[type - BarModTitle][0])
+				continue;
+			len = (up ? bar_lines(mtxt[type - BarModTitle]) * fh
+					: bar_status_run(NULL, 0, 0, 0, mtxt[type - BarModTitle], 0, 0, -1)) + bar_lrpad;
+			break;
 		default:
 			if (type < BarModVolume || type >= BarModCount
 					|| !showmods || !bar_modtxt[type][0])
 				continue;
 			len = (up ? bar_lines(bar_modtxt[type]) * fh
 					: bar_status_run(NULL, 0, 0, 0, bar_modtxt[type], 0, 0, -1)) + bar_lrpad;
+			if (bar_has_slider(type) && !up)
+				len += barslidergap + barsliderw;
 			break;
 		}
 		slots[ns].type = type;
@@ -1020,6 +1095,11 @@ bar_draw(Monitor *m)
 			break;
 		case BarModSpacer:
 			break;
+		case BarModTitle:
+		case BarModCanvas:
+			bar_draw_text(&k, slots[j].start, slots[j].len, mtxt[slots[j].type - BarModTitle],
+					slots[j].type == BarModTitle ? SchemeTitle : SchemeCanvas);
+			break;
 		case BarModStatus:
 			bar_draw_text(&k, slots[j].start, slots[j].len, bar_status, SchemeStatus);
 			m->bar_statusx = slots[j].start;
@@ -1028,6 +1108,13 @@ bar_draw(Monitor *m)
 		default:
 			bar_draw_text(&k, slots[j].start, slots[j].len,
 					bar_modtxt[slots[j].type], bar_modsch[slots[j].type]);
+			if (bar_has_slider(slots[j].type) && !up)
+				bar_draw_slider(&k, slots[j].start, slots[j].len, slots[j].type);
+			if (slots[j].type >= BarModLaunch && slots[j].type - BarModLaunch
+					< (int)LENGTH(m->bar_btnx)) {
+				m->bar_btnx[slots[j].type - BarModLaunch] = slots[j].start;
+				m->bar_btnw[slots[j].type - BarModLaunch] = slots[j].len;
+			}
 			break;
 		}
 	}
@@ -1049,6 +1136,60 @@ bar_draw_all(void)
 	Monitor *m;
 	wl_list_for_each(m, &mons, link)
 		bar_draw(m);
+}
+
+static void
+bar_mon_txt(Monitor *m, int type, char *buf, size_t n)
+{
+	Client *c;
+	const char *s;
+	size_t o = 0, cnt = 0;
+	int t;
+
+	buf[0] = '\0';
+	if (type == BarModTitle) {
+		if (!(c = focustop(m)) || !(s = client_get_title(c)))
+			return;
+		/* copy the title, doubling '^' (bar escape char) and cutting it
+		 * after bartitlemax UTF-8 characters */
+		for (; *s && o + 4 < n; s++) {
+			if (((unsigned char)*s & 0xc0) != 0x80 && bartitlemax > 0
+					&& cnt++ >= (size_t)bartitlemax) {
+				memcpy(buf + o, "...", 3);
+				o += 3;
+				break;
+			}
+			if (*s == '^')
+				buf[o++] = '^';
+			buf[o++] = *s;
+		}
+		while (o > 0 && ((unsigned char)buf[o - 1] & 0xc0) == 0xc0)
+			o--; /* never leave a dangling UTF-8 lead byte */
+		buf[o] = '\0';
+	} else if (type == BarModCanvas && m->canvas) {
+		t = getcurrenttag(m);
+		if (m->tiling[t])
+			snprintf(buf, n, "%s", barfmt_tiling);
+		else
+			snprintf(buf, n, barfmt_canvas, -m->canvas[t].cx, -m->canvas[t].cy);
+	}
+}
+
+/* Called every frame: redraw the bar when the canvas position shown by
+ * BarModCanvas has changed (panning, homecanvas, tag switch...). */
+static void
+bar_canvas_check(Monitor *m)
+{
+	int t;
+
+	if (!bar_modused[BarModCanvas] || !m->canvas)
+		return;
+	t = getcurrenttag(m);
+	if (m->bar_cx == m->canvas[t].cx && m->bar_cy == m->canvas[t].cy)
+		return;
+	m->bar_cx = m->canvas[t].cx;
+	m->bar_cy = m->canvas[t].cy;
+	bar_draw(m);
 }
 
 static void
@@ -1142,6 +1283,7 @@ bar_mon_create(Monitor *m)
 	m->bar_float = !barreserve;
 	m->bar_above = barabovewindows;
 	m->bar_scene = wlr_scene_buffer_create(layers[m->bar_above ? LyrTop : LyrBottom], NULL);
+	wlr_scene_buffer_set_backdrop_blur(m->bar_scene, blur);
 	wlr_scene_node_set_enabled(&m->bar_scene->node, 0);
 }
 
@@ -1157,6 +1299,46 @@ bar_mon_destroy(Monitor *m)
 	bar_pool_reset(m);
 	if (bar_hover == m)
 		bar_hover = NULL;
+}
+
+/* Space that layer surfaces with an exclusive zone (e.g. the on-screen
+ * keyboard) take on the bar's edge. The bar moves inwards by this much so
+ * it stays visible and tappable above them. */
+static int
+bar_lift(Monitor *m)
+{
+	static const uint32_t edge[] = {
+		[BarTop] = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP,
+		[BarBottom] = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+		[BarLeft] = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+		[BarRight] = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+	};
+	static const uint32_t opposite[] = {
+		[BarTop] = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+		[BarBottom] = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP,
+		[BarLeft] = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+		[BarRight] = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+	};
+	const struct wlr_layer_surface_v1_state *st;
+	LayerSurface *l;
+	int i, lift = 0, mg;
+
+	if (!barliftlayers || m->bar_pos < BarTop || m->bar_pos > BarRight)
+		return 0;
+	for (i = 0; i < (int)LENGTH(m->layers); i++) {
+		wl_list_for_each(l, &m->layers[i], link) {
+			if (!l->mapped || !l->layer_surface)
+				continue;
+			st = &l->layer_surface->current;
+			if (st->exclusive_zone <= 0 || !(st->anchor & edge[m->bar_pos])
+					|| (st->anchor & opposite[m->bar_pos]))
+				continue;
+			mg = m->bar_pos == BarTop ? st->margin.top : m->bar_pos == BarBottom
+				? st->margin.bottom : m->bar_pos == BarLeft ? st->margin.left : st->margin.right;
+			lift = bar_imax(lift, st->exclusive_zone + mg);
+		}
+	}
+	return lift;
 }
 
 static void
@@ -1212,6 +1394,13 @@ bar_mon_layout(Monitor *m)
 		w = L; h = T;
 		break;
 	}
+	m->bar_lift = bar_lift(m);
+	switch (m->bar_pos) {
+	case BarBottom: y -= m->bar_lift; break;
+	case BarTop:    y += m->bar_lift; break;
+	case BarLeft:   x += m->bar_lift; break;
+	case BarRight:  x -= m->bar_lift; break;
+	}
 	m->bar_area.x = x;
 	m->bar_area.y = y;
 	m->bar_area.width = w;
@@ -1266,14 +1455,19 @@ bar_click(Monitor *m, double cx, double cy, unsigned int button, uint32_t mods)
 	const Button *b;
 	unsigned int click = ClkTitle;
 	Arg tagarg = {0};
-	int rx = (int)(cx - m->bar_area.x), ry = (int)(cy - m->bar_area.y), u, i;
+	int u = bar_u(m, cx, cy), i;
 
-	if (bar_horiz(m))
-		u = rx;
-	else if (bar_up(m) || barvertmode == BarRotCW)
-		u = ry;
-	else
-		u = m->bar_area.height - 1 - ry;
+	/* touch buttons: a tap (or left click) runs them; the half gap on each
+	 * side counts too, so a finger doesn't have to hit the text exactly */
+	if (button == BTN_LEFT) {
+		for (i = 0; i < (int)LENGTH(m->bar_btnx); i++) {
+			if (m->bar_btnw[i] > 0 && u >= m->bar_btnx[i] - barmodulegap / 2
+					&& u < m->bar_btnx[i] + m->bar_btnw[i] + barmodulegap / 2) {
+				touchbutton(BarModLaunch + i);
+				return;
+			}
+		}
+	}
 
 	for (i = 0; i < TAGCOUNT; i++) {
 		if (m->bar_tagw[i] > 0 && u >= m->bar_tagx[i]
@@ -1431,6 +1625,26 @@ bar_setmod(int mod, int sch, const char *txt)
 	return 1;
 }
 
+/* Shows the touch buttons in tablet mode or while the screen is used by
+ * touch (bartouchbtns), and marks the active toggles. */
+static void
+bar_touch_update(void)
+{
+	int show = bartouchbtns == 2 || (bartouchbtns == 1 && (tabletmode || touchused));
+	int ch = 0;
+
+	ch |= bar_setmod(BarModLaunch, SchemeButton,
+			(show || barlaunchalways) ? barlaunchtxt : "");
+	ch |= bar_setmod(BarModKbd, osk_shown ? SchemeButtonOn : SchemeButton,
+			(show || barkbdalways) ? barkbdtxt : "");
+	ch |= bar_setmod(BarModRotate, rotlock ? SchemeButtonOn : SchemeButton,
+			show ? (rotlock ? barrotlocktxt : barrottxt) : "");
+	ch |= bar_setmod(BarModFull, SchemeButton, show ? barfulltxt : "");
+	ch |= bar_setmod(BarModKill, SchemeButton, show ? barkilltxt : "");
+	if (ch)
+		bar_draw_all();
+}
+
 static int
 bar_upd_cpu(void)
 {
@@ -1494,6 +1708,65 @@ bar_upd_temp(void)
 	return bar_setmod(BarModTemp, v >= bartempwarn ? SchemeTempWarn : SchemeTemp, t);
 }
 
+/* BarModDistro: Nerd Font logo of the distro (bardistro, "auto" = /etc/os-release) */
+static const struct { const char *id; unsigned cp; } bar_distros[] = {
+	{ "alpine", 0xf300 }, { "aosc", 0xf301 }, { "arch", 0xf303 }, { "centos", 0xf304 },
+	{ "debian", 0xf306 }, { "devuan", 0xf307 }, { "elementary", 0xf309 }, { "fedora", 0xf30a },
+	{ "freebsd", 0xf30c }, { "gentoo", 0xf30d }, { "linuxmint", 0xf30e }, { "mageia", 0xf310 },
+	{ "manjaro", 0xf312 }, { "nixos", 0xf313 }, { "opensuse", 0xf314 }, { "raspbian", 0xf315 },
+	{ "rhel", 0xf316 }, { "slackware", 0xf318 }, { "ubuntu", 0xf31b }, { "almalinux", 0xf31d },
+	{ "artix", 0xf31f }, { "deepin", 0xf321 }, { "endeavouros", 0xf322 }, { "guix", 0xf325 },
+	{ "kali", 0xf327 }, { "openbsd", 0xf328 }, { "parrot", 0xf329 }, { "pop", 0xf32a },
+	{ "rocky", 0xf32b }, { "solus", 0xf32d }, { "void", 0xf32e }, { "zorin", 0xf32f },
+	{ "neon", 0xf331 }, { "kubuntu", 0xf333 }, { "garuda", 0xf337 }, { "hyperbola", 0xf33a },
+	{ "mx", 0xf33f }, { "parabola", 0xf340 }, { "qubes", 0xf342 }, { "tails", 0xf343 },
+	{ "trisquel", 0xf344 }, { "archcraft", 0xf345 }, { "arcolinux", 0xf346 },
+	{ "postmarketos", 0xf374 }, { "nobara", 0xf380 }, { "cachyos", 0xf385 },
+};
+
+static int
+bar_upd_distro(void)
+{
+	static char shown[32], t[BAR_TXT];
+	char id[64] = "", name[128] = "", line[256], icon[4];
+	unsigned cp = 0xf31a;  /* tux when unknown */
+	size_t i, n;
+	FILE *f;
+
+	if (!strcmp(shown, bardistro) && t[0])
+		return bar_setmod(BarModDistro, SchemeDistro, t);
+	snprintf(shown, sizeof(shown), "%s", bardistro);
+	if (strcmp(bardistro, "auto"))
+		snprintf(id, sizeof(id), "%s", bardistro);
+	else if ((f = fopen("/etc/os-release", "r"))) {
+		while (fgets(line, sizeof(line), f)) {
+			bar_chomp(line);
+			if (!strncmp(line, "ID=", 3))
+				snprintf(id, sizeof(id), "%s", line + 3 + (line[3] == '"'));
+			else if (!strncmp(line, "NAME=", 5))
+				snprintf(name, sizeof(name), "%s", line + 5 + (line[5] == '"'));
+		}
+		fclose(f);
+	}
+	if ((n = strlen(id)) && id[n - 1] == '"')
+		id[n - 1] = '\0';
+	if ((n = strlen(name)) && name[n - 1] == '"')
+		name[n - 1] = '\0';
+	if (!name[0])
+		snprintf(name, sizeof(name), "%s", id);
+	for (i = 0; i < LENGTH(bar_distros); i++)
+		if (!strncmp(id, bar_distros[i].id, strlen(bar_distros[i].id))) {  /* prefix: opensuse-tumbleweed */
+			cp = bar_distros[i].cp;
+			break;
+		}
+	icon[0] = (char)(0xe0 | (cp >> 12));
+	icon[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+	icon[2] = (char)(0x80 | (cp & 0x3f));
+	icon[3] = '\0';
+	bar_format(t, sizeof(t), barfmt_distro, icon, 0, name, 0, 0);
+	return bar_setmod(BarModDistro, SchemeDistro, t);
+}
+
 static int
 bar_upd_bat(void)
 {
@@ -1533,6 +1806,9 @@ bar_upd_bri(void)
 		pct = 0;
 	if (pct > 100)
 		pct = 100;
+	if (penumbra_monotonic_ms() < bar_sl_hold[1])
+		return 0;
+	bar_bri_pct = pct;
 	bar_format(t, sizeof(t), barfmt_bri, baricon_bri, pct, NULL, 0, 0);
 	return bar_setmod(BarModBrightness, SchemeBrightness, t);
 }
@@ -1549,6 +1825,10 @@ bar_upd_vol(void)
 		return bar_setmod(BarModVolume, SchemeVolume, "");
 	pct = (int)(strtod(p + 7, NULL) * 100.0 + 0.5);
 	muted = strstr(bar_vol_buf, "MUTED") != NULL;
+	if (penumbra_monotonic_ms() < bar_sl_hold[0])
+		return 0;
+	bar_vol_pct = pct;
+	bar_vol_muted = muted;
 	icon = muted ? baricons_vol[0] : pct < 50 ? baricons_vol[1] : baricons_vol[2];
 	bar_format(t, sizeof(t), barfmt_vol, icon, pct, muted ? "muted" : "", 0, 0);
 	return bar_setmod(BarModVolume, muted ? SchemeMuted : SchemeVolume, t);
@@ -1619,6 +1899,287 @@ bar_vol_start(void)
 	bar_vol_fd = fds[0];
 }
 
+/* Runs argv with every "%p" argument replaced by "<pct>%". */
+static void
+bar_run_pct(const char *const *argv, int pct)
+{
+	char *args[16], val[16];
+	int i;
+	pid_t pid;
+
+	if (!argv || !argv[0])
+		return;
+	snprintf(val, sizeof(val), "%d%%", pct);
+	for (i = 0; argv[i] && i < 15; i++)
+		args[i] = strcmp(argv[i], "%p") ? (char *)argv[i] : val;
+	args[i] = NULL;
+	if ((pid = fork()) == 0) {
+		setsid();
+		execvp(args[0], args);
+		_exit(127);
+	}
+}
+
+/* Sets volume (which = 0) or brightness (which = 1) to pct and shows it
+ * right away, without waiting for the next poll. */
+static void
+bar_slider_set(int which, int pct)
+{
+	char t[BAR_TXT];
+
+	pct = bar_imax(which ? barbrimin : 0, bar_imin(pct, 100));
+	bar_sl_hold[which] = penumbra_monotonic_ms() + 1500;
+	if (which) {
+		bar_bri_pct = pct;
+		bar_format(t, sizeof(t), barfmt_bri, baricon_bri, pct, NULL, 0, 0);
+		bar_setmod(BarModBrightness, SchemeBrightness, t);
+	} else {
+		bar_vol_pct = pct;
+		bar_format(t, sizeof(t), barfmt_vol,
+				bar_vol_muted ? baricons_vol[0] : pct < 50 ? baricons_vol[1] : baricons_vol[2],
+				pct, bar_vol_muted ? "muted" : "", 0, 0);
+		bar_setmod(BarModVolume, bar_vol_muted ? SchemeMuted : SchemeVolume, t);
+	}
+	if (pct != bar_sl_last[which]) {
+		bar_sl_last[which] = pct;
+		bar_run_pct(which ? barbriset : barvolset, pct);
+	}
+	bar_draw_all();
+}
+
+/* Position along the bar (the "u" axis bar_click uses). */
+static int
+bar_u(Monitor *m, double cx, double cy)
+{
+	int rx = (int)(cx - m->bar_area.x), ry = (int)(cy - m->bar_area.y);
+
+	if (bar_horiz(m))
+		return rx;
+	if (bar_up(m) || barvertmode == BarRotCW)
+		return ry;
+	return m->bar_area.height - 1 - ry;
+}
+
+/* Which slider is at (cx, cy): 0 = volume, 1 = brightness, -1 = none.
+ * pad widens the hit area (fingers are less precise than the mouse). */
+static int
+bar_slider_at(Monitor *m, double cx, double cy, int pad)
+{
+	int i, u = bar_u(m, cx, cy);
+
+	for (i = 0; i < 2; i++)
+		if (m->bar_slw[i] > 0 && u >= m->bar_slx[i] - pad
+				&& u < m->bar_slx[i] + m->bar_slw[i] + pad)
+			return i;
+	return -1;
+}
+
+/* Which slider module (label included) is at (cx, cy), or -1. */
+static int
+bar_slidermod_at(Monitor *m, double cx, double cy)
+{
+	int i, u = bar_u(m, cx, cy);
+
+	for (i = 0; i < 2; i++)
+		if (m->bar_mw[i] > 0 && u >= m->bar_mx[i] && u < m->bar_mx[i] + m->bar_mw[i])
+			return i;
+	return -1;
+}
+
+static void
+bar_slider_drag(double cx, double cy)
+{
+	Monitor *m = bar_sl_mon;
+	int which = bar_sl_active, u;
+
+	if (which < 0 || !m || m->bar_slw[which] <= 0)
+		return;
+	u = bar_u(m, cx, cy);
+	bar_slider_set(which, (u - m->bar_slx[which]) * 100 / m->bar_slw[which]);
+}
+
+/* Starts dragging the slider under (cx, cy); returns 1 if there was one. */
+static int
+bar_slider_begin(Monitor *m, double cx, double cy, int pad)
+{
+	int which = bar_slider_at(m, cx, cy, pad);
+
+	if (which < 0)
+		return 0;
+	bar_sl_active = which;
+	bar_sl_mon = m;
+	bar_slider_drag(cx, cy);
+	return 1;
+}
+
+static void
+bar_slider_end(void)
+{
+	bar_sl_active = -1;
+	bar_sl_mon = NULL;
+}
+
+/* Scroll over a volume/brightness module; returns 1 if handled. */
+static int
+bar_slider_scroll(Monitor *m, double cx, double cy, int up)
+{
+	int which = bar_slidermod_at(m, cx, cy), cur;
+
+	if (which < 0)
+		return 0;
+	cur = which ? bar_bri_pct : bar_vol_pct;
+	if (cur < 0)
+		return 1;
+	bar_slider_set(which, cur + (up ? barsliderstep : -barsliderstep));
+	return 1;
+}
+
+/* --- wifi / bluetooth --- */
+
+/* nmcli -t escapes ':' and '\' with a backslash */
+static void
+bar_unescape(char *s)
+{
+	char *o = s;
+
+	for (; *s; s++) {
+		if (*s == '\\' && s[1])
+			s++;
+		*o++ = *s;
+	}
+	*o = '\0';
+}
+
+static void
+bar_wifi_parse(char *out)
+{
+	char name[BAR_TXT] = "", t[BAR_TXT];
+	char *line, *save = NULL;
+
+	for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		if (strncmp(line, "802-11-wireless:", 16))
+			continue;
+		snprintf(name, sizeof(name), "%s", line + 16);
+		bar_unescape(name);
+		break;
+	}
+	if (name[0])
+		bar_format(t, sizeof(t), barfmt_wifi, "", 0, name, 0, 0);
+	else
+		snprintf(t, sizeof(t), "%s", barwifioff);
+	if (bar_setmod(BarModWifi, name[0] ? SchemeWifi : SchemeNetOff, t))
+		bar_draw_all();
+}
+
+static void
+bar_bt_parse(char *out)
+{
+	char name[BAR_TXT] = "", t[BAR_TXT];
+	char *line, *save = NULL, *p;
+	int n = 0;
+
+	for (line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		/* "Device AA:BB:CC:DD:EE:FF Name" */
+		if (strncmp(line, "Device ", 7) || !(p = strchr(line + 7, ' ')))
+			continue;
+		if (!n++)
+			snprintf(name, sizeof(name), "%s", p + 1);
+	}
+	if (n > 1) {
+		size_t l = strlen(name);
+		snprintf(name + l, sizeof(name) - l, " +%d", n - 1);
+	}
+	if (n)
+		bar_format(t, sizeof(t), barfmt_bt, "", n, name, 0, 0);
+	else
+		snprintf(t, sizeof(t), "%s", barbtoff);
+	if (bar_setmod(BarModBluetooth, n ? SchemeBluetooth : SchemeNetOff, t))
+		bar_draw_all();
+}
+
+static int
+bar_cmd_cb(int fd, uint32_t mask, void *data)
+{
+	int i = (int)(intptr_t)data;
+	BarCmd *bc = &bar_cmds[i];
+	ssize_t n = read(fd, bc->buf + bc->len, sizeof(bc->buf) - bc->len - 1);
+
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return 0;
+	if (n > 0)
+		bc->len += (size_t)n;
+	if (n > 0 && bc->len < sizeof(bc->buf) - 1)
+		return 0;
+	bc->buf[bc->len] = '\0';
+	wl_event_source_remove(bc->src);
+	bc->src = NULL;
+	close(fd);
+	bc->fd = -1;
+	bc->pid = 0;
+	if (i == 0)
+		bar_wifi_parse(bc->buf);
+	else
+		bar_bt_parse(bc->buf);
+	return 0;
+}
+
+static void
+bar_cmd_start(int i, const char *const *argv)
+{
+	BarCmd *bc = &bar_cmds[i];
+	int fds[2], devnull;
+	pid_t pid;
+
+	if (!argv || !argv[0])
+		return;
+	if (bc->fd >= 0) {
+		/* previous run hangs (e.g. bluetoothctl waiting for bluetoothd) */
+		if (bc->pid > 0)
+			kill(bc->pid, SIGKILL);
+		return;
+	}
+	if (pipe(fds) < 0)
+		return;
+	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+	if ((pid = fork()) < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return;
+	}
+	if (pid == 0) {
+		dup2(fds[1], STDOUT_FILENO);
+		if ((devnull = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDERR_FILENO);
+		}
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+	close(fds[1]);
+	fd_set_nonblock(fds[0]);
+	bc->len = 0;
+	bc->src = wl_event_loop_add_fd(event_loop, fds[0], WL_EVENT_READABLE,
+			bar_cmd_cb, (void *)(intptr_t)i);
+	if (!bc->src) {
+		close(fds[0]);
+		return;
+	}
+	bc->fd = fds[0];
+	bc->pid = pid;
+}
+
+static int
+bar_net_tick(void *data)
+{
+	if (bar_modused[BarModWifi])
+		bar_cmd_start(0, barwificmd);
+	if (bar_modused[BarModBluetooth])
+		bar_cmd_start(1, barbtcmd);
+	wl_event_source_timer_update(bar_net_src, barnetinterval > 0 ? barnetinterval : 10000);
+	return 0;
+}
+
 static void
 bar_layout_update(struct wlr_keyboard *kb)
 {
@@ -1652,6 +2213,7 @@ bar_sys_update(void)
 	if (bar_modused[BarModRam])        d |= bar_upd_ram();
 	if (bar_modused[BarModTemp])       d |= bar_upd_temp();
 	if (bar_modused[BarModBattery])    d |= bar_upd_bat();
+	if (bar_modused[BarModDistro])     d |= bar_upd_distro();
 	if (bar_modused[BarModBrightness]) d |= bar_upd_bri();
 	return d;
 }
@@ -1825,31 +2387,113 @@ bar_clock_tick(void *data)
 		bar_draw_all();
 	}
 	ms = (strstr(barclockfmt, "%S") || strstr(barclockfmt, "%T"))
-		? 1000 : (60 - tm.tm_sec) * 1000 + 20;
+		? 1000 : MIN((60 - tm.tm_sec) * 1000 + 20, 15000);  /* monotonic timers sleep with the machine: re-check often so a resume is at most 15 s stale */
 	wl_event_source_timer_update(bar_clock_src, ms);
 	return 0;
+}
+
+/* Default module order from the config, unless settings already set one. */
+static void
+bar_order_default(void)
+{
+	int i;
+
+	if (bar_ordern >= 0)
+		return;
+	bar_ordern = 0;
+	for (i = 0; i < (int)LENGTH(barorder) && bar_ordern < BAR_MAXSLOTS; i++)
+		bar_order[bar_ordern++] = barorder[i];
+}
+
+/* Marks the modules in bar_order as used and starts whatever they need
+ * (timers, device lookups). Safe to call again after the order changed:
+ * only modules that weren't running before are started. */
+static void
+bar_modules_start(void)
+{
+	int i, was[BarModCount];
+
+	memcpy(was, bar_modused, sizeof(was));
+	for (i = 0; i < bar_ordern; i++)
+		if (bar_order[i] >= 0 && bar_order[i] < BarModCount)
+			bar_modused[bar_order[i]] = 1;
+	if (bar_modused[BarModBattery] && !was[BarModBattery])
+		bar_bat_find();
+	if (bar_modused[BarModBrightness] && !was[BarModBrightness])
+		bar_bl_find();
+	if (bar_modused[BarModTemp] && !was[BarModTemp])
+		bar_temp_find();
+	bar_sys_update();
+	if (bar_modused[BarModVolume] && !was[BarModVolume])
+		bar_vol_start();
+	if (!bar_sys_src && (bar_modused[BarModCpu] || bar_modused[BarModRam]
+			|| bar_modused[BarModTemp] || bar_modused[BarModBattery] || bar_modused[BarModDistro]
+			|| bar_modused[BarModBrightness] || bar_modused[BarModVolume])) {
+		bar_sys_src = wl_event_loop_add_timer(event_loop, bar_sys_tick, NULL);
+		wl_event_source_timer_update(bar_sys_src, barsysinterval > 0 ? barsysinterval : 2000);
+	}
+	if (!bar_kick_src && (bar_modused[BarModBrightness] || bar_modused[BarModVolume]))
+		bar_kick_src = wl_event_loop_add_timer(event_loop, bar_kick_tick, NULL);
+	if (!bar_net_src && (bar_modused[BarModWifi] || bar_modused[BarModBluetooth])) {
+		bar_net_src = wl_event_loop_add_timer(event_loop, bar_net_tick, NULL);
+		bar_net_tick(NULL);
+	}
+}
+
+/* Text metrics that depend on the font, the padding and the tag labels. */
+static void
+bar_metrics(void)
+{
+	int i;
+
+	if (!bar_font)
+		return;
+	bar_lrpad = barlrpad > 0 ? barlrpad : bar_font->height;
+	bar_maxtagw = 0;
+	for (i = 0; i < TAGCOUNT; i++) {
+		const char *txt = bartags[i] ? bartags[i] : "";
+		bar_maxtagw = bar_imax(bar_maxtagw, bar_textw(txt, strlen(txt)));
+	}
+}
+
+/* Swaps the bar font at runtime; keeps the old one if the new can't load. */
+static int
+bar_set_font(const char *name)
+{
+	struct fcft_font *f;
+	const char *names[LENGTH(barfonts)];
+	size_t i;
+
+	if (!bar_font || !name || !*name)
+		return 0;
+	/* keep the icon fallback font(s) from the config behind the new font */
+	names[0] = name;
+	for (i = 1; i < LENGTH(barfonts); i++)
+		names[i] = barfonts[i];
+	if (!(f = fcft_from_name(LENGTH(barfonts), names, NULL))) {
+		fprintf(stderr, "penumbra: bar: can't load font '%s', keeping the old one\n", name);
+		return 0;
+	}
+	fcft_destroy(bar_font);
+	bar_font = f;
+	bar_metrics();
+	return 1;
 }
 
 static void
 bar_init(void)
 {
-	int i;
-
 	if (!fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR)) {
-		fprintf(stderr, "lilith: bar: fcft_init failed, bar disabled\n");
+		fprintf(stderr, "penumbra: bar: fcft_init failed, bar disabled\n");
 		return;
 	}
 	bar_font = fcft_from_name(LENGTH(barfonts), barfonts, NULL);
 	if (!bar_font) {
-		fprintf(stderr, "lilith: bar: can't load font '%s', bar disabled\n", barfonts[0]);
+		fprintf(stderr, "penumbra: bar: can't load font '%s', bar disabled\n", barfonts[0]);
 		fcft_fini();
 		return;
 	}
-	bar_lrpad = barlrpad > 0 ? barlrpad : bar_font->height;
-	for (i = 0; i < TAGCOUNT; i++) {
-		const char *txt = bartags[i] ? bartags[i] : "";
-		bar_maxtagw = bar_imax(bar_maxtagw, bar_textw(txt, strlen(txt)));
-	}
+	bar_metrics();
 
 	if (barstatusstdin && !isatty(STDIN_FILENO)) {
 		fd_set_nonblock(STDIN_FILENO);
@@ -1861,26 +2505,8 @@ bar_init(void)
 		bar_clock_tick(NULL);
 	}
 
-	for (i = 0; i < (int)LENGTH(barorder); i++)
-		if (barorder[i] >= 0 && barorder[i] < BarModCount)
-			bar_modused[barorder[i]] = 1;
-	if (bar_modused[BarModBattery])
-		bar_bat_find();
-	if (bar_modused[BarModBrightness])
-		bar_bl_find();
-	if (bar_modused[BarModTemp])
-		bar_temp_find();
-	bar_sys_update();
-	if (bar_modused[BarModVolume])
-		bar_vol_start();
-	if (bar_modused[BarModCpu] || bar_modused[BarModRam] || bar_modused[BarModTemp]
-			|| bar_modused[BarModBattery] || bar_modused[BarModBrightness]
-			|| bar_modused[BarModVolume]) {
-		bar_sys_src = wl_event_loop_add_timer(event_loop, bar_sys_tick, NULL);
-		wl_event_source_timer_update(bar_sys_src, barsysinterval > 0 ? barsysinterval : 2000);
-	}
-	if (bar_modused[BarModBrightness] || bar_modused[BarModVolume])
-		bar_kick_src = wl_event_loop_add_timer(event_loop, bar_kick_tick, NULL);
+	bar_order_default();
+	bar_modules_start();
 	if (kb_group)
 		bar_layout_update(&kb_group->wlr_group->keyboard);
 }
@@ -1902,6 +2528,19 @@ bar_cleanup(void)
 		wl_event_source_remove(bar_vol_src);
 	if (bar_vol_fd >= 0)
 		close(bar_vol_fd);
+	if (bar_net_src)
+		wl_event_source_remove(bar_net_src);
+	bar_net_src = NULL;
+	for (i = 0; i < 2; i++) {
+		if (bar_cmds[i].src)
+			wl_event_source_remove(bar_cmds[i].src);
+		if (bar_cmds[i].fd >= 0)
+			close(bar_cmds[i].fd);
+		if (bar_cmds[i].pid > 0)
+			kill(bar_cmds[i].pid, SIGKILL);
+		bar_cmds[i].src = NULL;
+		bar_cmds[i].fd = -1;
+	}
 	bar_stdin_src = bar_clock_src = bar_sys_src = bar_kick_src = bar_vol_src = NULL;
 	bar_vol_fd = -1;
 	for (i = 0; i < BAR_NSOLID; i++) {

@@ -1,4 +1,7 @@
-lilith
+penumbra
 *.o
 *-protocol.h
-lilith-*.tar.gz
+wal_colors.h
+penumbra-*.tar.gz
+penumbra.safe
+__pycache__/

@@ -15,7 +15,7 @@
 #include "stb_image.h"
 #pragma GCC diagnostic pop
 
-#define WP_MAXSIDE 8192
+#define WP_MAXSIDE 2560  /* longest wallpaper side kept in RAM/VRAM; above a 1080p screen + parallax margin, 4K images would cost 32 MB */
 
 typedef struct {
 	struct wlr_buffer base;
@@ -24,6 +24,8 @@ typedef struct {
 
 static struct wlr_scene_tree *wallpaper_layer;
 static struct wlr_buffer *wp_image;
+static const char *wp_path;  /* current wallpaper (theme file can override wallpaper_path) */
+static float wp_bgcolor[4];  /* current fill color (theme file can override wallpaper_bgcolor) */
 
 static void
 wp_buf_destroy(struct wlr_buffer *b)
@@ -98,7 +100,7 @@ wp_load(const char *path)
 	WpBuffer *b;
 
 	if (!(px = stbi_load(path, &w, &h, &n, 4))) {
-		fprintf(stderr, "lilith: wallpaper %s: %s\n", path, stbi_failure_reason());
+		fprintf(stderr, "penumbra: wallpaper %s: %s\n", path, stbi_failure_reason());
 		return NULL;
 	}
 
@@ -122,7 +124,7 @@ wp_load(const char *path)
 		small = wp_shrink(px, w, h, nw, nh);
 		free(px);
 		if (!(px = small)) {
-			fprintf(stderr, "lilith: wallpaper %s: out of memory\n", path);
+			fprintf(stderr, "penumbra: wallpaper %s: out of memory\n", path);
 			return NULL;
 		}
 	}
@@ -144,15 +146,19 @@ wp_load(const char *path)
 static void
 wallpaper_init(void)
 {
-	if (!wallpaper_path || !*wallpaper_path)
+	if (!wp_path)
+		wp_path = wallpaper_path;
+	if (!wp_bgcolor[3] && !wp_bgcolor[0] && !wp_bgcolor[1] && !wp_bgcolor[2])
+		memcpy(wp_bgcolor, wallpaper_bgcolor, sizeof(wp_bgcolor));
+	if (!wp_path || !*wp_path)
 		return;
-	wp_image = wp_load(wallpaper_path);
+	wp_image = wp_load(wp_path);
 }
 
 static void
 wallpaper_mon_create(Monitor *m)
 {
-	m->wp_bg = wlr_scene_rect_create(wallpaper_layer, 0, 0, wallpaper_bgcolor);
+	m->wp_bg = wlr_scene_rect_create(wallpaper_layer, 0, 0, wp_bgcolor);
 	if (wp_image && (m->wp_img = wlr_scene_buffer_create(wallpaper_layer, wp_image)))
 		wlr_scene_buffer_set_filter_mode(m->wp_img, WLR_SCALE_FILTER_BILINEAR);
 	m->wp_valid = 0;
@@ -185,11 +191,11 @@ wallpaper_cleanup(void)
 static void
 wp_warn_small(Monitor *m, double pw, double ph)
 {
-	if (m->wp_warned || ((double)wp_image->width * ZOOMMIN >= pw
+	if (m->wp_warned || wallpaper_edge || ((double)wp_image->width * ZOOMMIN >= pw
 			&& (double)wp_image->height * ZOOMMIN >= ph))
 		return;
 	m->wp_warned = 1;
-	fprintf(stderr, "lilith: wallpaper %dx%d is too small for %s at zoom %.2f, "
+	fprintf(stderr, "penumbra: wallpaper %dx%d is too small for %s at zoom %.2f, "
 			"use at least %dx%d\n", wp_image->width, wp_image->height,
 			m->wlr_output->name, (double)ZOOMMIN,
 			(int)ceil(pw / ZOOMMIN), (int)ceil(ph / ZOOMMIN));
@@ -200,7 +206,7 @@ wallpaper_update(Monitor *m)
 {
 	struct wlr_box *mb = &m->m;
 	struct wlr_fbox src;
-	double sc, zoom, s, pw, ph, iw, ih, kx, ky, wd, hd, x0, y0, tx, ty;
+	double sc, zoom, s, pw, ph, iw, ih, kx, ky, wd, hd, x0, y0, tx, ty, wf, ptr, zsp;
 	int dx0, dy0, dx1, dy1;
 
 	if (!m->wp_bg || mb->width <= 0 || mb->height <= 0)
@@ -208,18 +214,22 @@ wallpaper_update(Monitor *m)
 
 	sc = (double)m->wlr_output->scale;
 	zoom = 1.0;
+	wf = 0.0;
 	tx = ty = 0.0;
 	if (wallpaper_mode == 1) {
 		zoom = m->zoom_scale;
-		if (m->canvas && wallpaper_pan_factor > 0.0) {
+		wf = wallpaper_pan_factor * parallax;
+		if (m->canvas && wf > 0.0) {
 			int ti = getcurrenttag(m);
 			double fx = m->w.x + m->w.width / 2.0;
 			double fy = m->w.y + m->w.height / 2.0;
-			tx = wallpaper_pan_factor * ((m->canvas[ti].cx + m->pan_off_x) * zoom
+			tx = wf * ((m->canvas[ti].cx + m->pan_off_x) * zoom
 					+ (m->zoom_pan_x - fx * (1.0 - zoom)));
-			ty = wallpaper_pan_factor * ((m->canvas[ti].cy + m->pan_off_y) * zoom
+			ty = wf * ((m->canvas[ti].cy + m->pan_off_y) * zoom
 					+ (m->zoom_pan_y - fy * (1.0 - zoom)));
 		}
+		tx += m->pp_x;
+		ty += m->pp_y;
 	}
 	if (m->wp_valid && fabs(zoom - m->wp_zoom) < 1e-9
 			&& fabs(sc - m->wp_scale) < 1e-9
@@ -247,8 +257,11 @@ wallpaper_update(Monitor *m)
 
 	if (wallpaper_mode == 1) {
 		s = pow(zoom, wallpaper_zoom_strength);
-		if (wallpaper_edge)
-			s = MAX(s, MAX(pw / iw, ph / ih));
+		ptr = (double)parallaxpointer * parallax;
+		zsp = pow(4.0, wallpaper_zoom_factor * parallax);  /* spare for the zoom scale below, which stays within 1/zsp..zsp */
+		if (wallpaper_edge)  /* spare edge for the pan, pointer and zoom parallax */
+			s = MAX(s, MAX(pw / iw, ph / ih) * (1.0 + wf * 0.2 + 2.0 * ptr * sc / MIN(pw, ph)) * zsp);
+		s *= pow(MIN(4.0, MAX(0.25, zoom)), wallpaper_zoom_factor * parallax);
 		kx = ky = s;
 		wp_warn_small(m, pw, ph);
 	} else {
